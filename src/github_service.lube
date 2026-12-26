@@ -1,0 +1,293 @@
+// github_service.lube - GitHub CLI (`gh`) Integration, External Editor/Terminal/Finder Launchers & AI Commit Generator
+import fs
+import sys
+import lgit_os
+
+fn gh_account_status(): Object {
+  imut r = sys.run(["gh", "api", "user"], {cwd: sys.cwd()})
+  if r.code == 0 and r.stdout.trim().starts_with("\{") {
+    imut u = lgit_os.json_parse(r.stdout, {})
+    imut login = str(get(u, "login", ""))
+    if login != "" {
+      return {
+        loggedIn: true,
+        login: login,
+        name: str(get(u, "name", login)),
+        email: str(get(u, "email", "")),
+        avatarUrl: str(get(u, "avatar_url", "https://github.com/{login}.png?size=64")),
+        host: "github.com"
+      }
+    }
+  }
+  imut st = sys.run(["gh", "auth", "status"], {cwd: sys.cwd()})
+  imut combined = st.stdout + "\n" + st.stderr
+  if "Logged in to github.com account " in combined {
+    imut login = combined.split("Logged in to github.com account ")[1].split(" ")[0].trim()
+    return {
+      loggedIn: true,
+      login: login,
+      name: login,
+      email: "",
+      avatarUrl: "https://github.com/{login}.png?size=64",
+      host: "github.com"
+    }
+  }
+  return {loggedIn: false, login: "", name: "", email: "", avatarUrl: "", host: "github.com"}
+}
+
+fn gh_list_user_repos(): List {
+  imut r = sys.run([
+    "gh", "repo", "list", "--limit", "60",
+    "--json", "name,nameWithOwner,description,isPrivate,isFork,url,sshUrl,updatedAt"
+  ], {cwd: sys.cwd()})
+  if r.code != 0 { return [] }
+  imut parsed = lgit_os.json_parse(r.stdout, [])
+  if type(parsed) == "List" { return parsed }
+  return []
+}
+
+fn gh_list_pull_requests(repo_path: str): List {
+  if not is_git_repo_dir(repo_path) { return [] }
+  imut r = sys.run([
+    "gh", "pr", "list", "--state", "open", "--limit", "40",
+    "--json", "number,title,headRefName,baseRefName,author,isDraft,updatedAt,url,statusCheckRollup"
+  ], {cwd: repo_path})
+  if r.code != 0 { return [] }
+  imut parsed = lgit_os.json_parse(r.stdout, [])
+  if type(parsed) != "List" { return [] }
+  mut out = []
+  for pr in parsed {
+    mut author_login = ""
+    imut auth_obj = get(pr, "author", {})
+    if type(auth_obj) == "Object" { author_login = str(get(auth_obj, "login", "")) }
+    mut check_state = "none"
+    imut checks = get(pr, "statusCheckRollup", [])
+    if type(checks) == "List" and len(checks) > 0 {
+      check_state = "success"
+      for chk in checks {
+        imut conc = str(get(chk, "conclusion", "")).upper()
+        imut stat = str(get(chk, "status", "")).upper()
+        if conc == "FAILURE" or conc == "TIMED_OUT" or conc == "ERROR" {
+          check_state = "failure"
+          break
+        } else if stat != "COMPLETED" or conc == "" or conc == "PENDING" {
+          check_state = "pending"
+        }
+      }
+    }
+    out.push({
+      number: Number(get(pr, "number", 0), 0),
+      title: str(get(pr, "title", "")),
+      headRefName: str(get(pr, "headRefName", "")),
+      baseRefName: str(get(pr, "baseRefName", "")),
+      author: author_login,
+      isDraft: get(pr, "isDraft", false) == true,
+      updatedAt: str(get(pr, "updatedAt", "")),
+      url: str(get(pr, "url", "")),
+      checks: check_state
+    })
+  }
+  return out
+}
+
+fn gh_checkout_pr(repo_path: str, pr_number: Number): Object {
+  imut r = sys.run(["gh", "pr", "checkout", str(pr_number)], {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: (r.stderr + "\n" + r.stdout).trim()}
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn gh_create_pull_request(repo_path: str, title: str, body: str, base_branch: str, is_draft: Bool): Object {
+  if title.trim() == "" {
+    return {ok: false, error: "Pull request title is required"}
+  }
+  // Ensure branch is pushed first
+  imut push_r = git_push_origin(repo_path, false, false)
+  if not get(push_r, "ok", false) {
+    return {ok: false, error: "Failed to push branch before creating PR: {get(push_r, "error", "")}"}
+  }
+  mut argv = ["gh", "pr", "create", "--title", title.trim(), "--body", body]
+  if base_branch.trim() != "" {
+    argv.push("--base")
+    argv.push(base_branch.trim())
+  }
+  if is_draft { argv.push("--draft") }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: (r.stderr + "\n" + r.stdout).trim()}
+  }
+  imut pr_url = r.stdout.trim().split("\n")[-1].trim()
+  return {ok: true, url: pr_url, git: git_full_state(repo_path, false)}
+}
+
+fn gh_publish_repository(repo_path: str, name: str, description: str, is_private: Bool, org: str = ""): Object {
+  if not is_git_repo_dir(repo_path) { return {ok: false, error: "Invalid Git repository"} }
+  imut clean_name = name.trim()
+  if clean_name == "" { return {ok: false, error: "Repository name is required"} }
+  mut full_slug = clean_name
+  if org.trim() != "" { full_slug = "{org.trim()}/{clean_name}" }
+  mut argv = ["gh", "repo", "create", full_slug, "--source=.", "--remote=origin", "--push"]
+  if is_private { argv.push("--private") }
+  else { argv.push("--public") }
+  if description.trim() != "" {
+    argv.push("--description")
+    argv.push(description.trim())
+  }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: (r.stderr + "\n" + r.stdout).trim()}
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn gh_pr_check_runs(repo_path: str, pr_number: Number): List {
+  if not is_git_repo_dir(repo_path) or pr_number <= 0 { return [] }
+  imut r = sys.run(["gh", "pr", "view", str(pr_number), "--json", "statusCheckRollup"], {cwd: repo_path})
+  if r.code != 0 { return [] }
+  imut parsed = lgit_os.json_parse(r.stdout, {})
+  imut list = get(parsed, "statusCheckRollup", [])
+  if type(list) != "List" { return [] }
+  mut out = []
+  for item in list {
+    out.push({
+      name: str(get(item, "name", get(item, "context", "Check"))),
+      status: str(get(item, "status", "COMPLETED")),
+      conclusion: str(get(item, "conclusion", get(item, "state", ""))),
+      url: str(get(item, "detailsUrl", get(item, "targetUrl", "")))
+    })
+  }
+  return out
+}
+
+fn launch_external_editor(editor_name: str, target_path: str): Object {
+  if target_path == "" or not fs.exists(target_path) {
+    return {ok: false, error: "Path does not exist: {target_path}"}
+  }
+  if editor_name == "Lube Code" {
+    if fs.exists("/Applications/Lube Code.app") {
+      sys.run(["open", "-a", "/Applications/Lube Code.app", target_path], {cwd: sys.cwd()})
+      return {ok: true}
+    }
+    if fs.exists("/opt/homebrew/bin/lcode") {
+      sys.run(["/opt/homebrew/bin/lcode", target_path], {cwd: sys.cwd()})
+      return {ok: true}
+    }
+  } else if editor_name == "Visual Studio Code" {
+    sys.run(["open", "-a", "Visual Studio Code", target_path], {cwd: sys.cwd()})
+    return {ok: true}
+  } else if editor_name == "Cursor" {
+    sys.run(["open", "-a", "Cursor", target_path], {cwd: sys.cwd()})
+    return {ok: true}
+  } else if editor_name == "Xcode" {
+    sys.run(["open", "-a", "Xcode", target_path], {cwd: sys.cwd()})
+    return {ok: true}
+  }
+  sys.run(["open", target_path], {cwd: sys.cwd()})
+  return {ok: true}
+}
+
+fn launch_external_shell(shell_name: str, repo_path: str): Object {
+  if repo_path == "" or not fs.exists(repo_path) {
+    return {ok: false, error: "Repository folder does not exist"}
+  }
+  mut app_name = "Terminal"
+  if shell_name == "iTerm2" and fs.exists("/Applications/iTerm.app") {
+    app_name = "iTerm"
+  }
+  sys.run(["open", "-a", app_name, repo_path], {cwd: repo_path})
+  return {ok: true}
+}
+
+fn generate_ai_commit_message(repo_path: str, selected_files: List): Object {
+  imut st = git_full_state(repo_path, false)
+  mut targets = selected_files
+  if len(targets) == 0 {
+    for f in get(st, "files", []) {
+      targets.push(str(get(f, "path", "")))
+    }
+  }
+  if len(targets) == 0 {
+    return {ok: false, error: "No changed files selected"}
+  }
+
+  mut added_files = str[]
+  mut modified_files = str[]
+  mut deleted_files = str[]
+  for f in get(st, "files", []) {
+    imut fp = str(get(f, "path", ""))
+    if not (fp in targets) { continue }
+    imut k = str(get(f, "kind", "modified"))
+    if k == "new" { added_files.push(fp) }
+    else if k == "deleted" { deleted_files.push(fp) }
+    else { modified_files.push(fp) }
+  }
+
+  // Extract changed function/heading hints from git diff
+  mut touched_symbols = str[]
+  imut dr = sys.run(["git", "diff", "-U0", "HEAD", "--"] + targets.slice(0, min(len(targets), 8)), {cwd: repo_path})
+  if dr.code == 0 {
+    for ln in dr.stdout.split("\n") {
+      if ln.starts_with("@@ ") and "@@ " in ln.slice(3) {
+        imut ctx = ln.split("@@")[-1].trim()
+        if ctx != "" and not (ctx in touched_symbols) and len(touched_symbols) < 5 {
+          touched_symbols.push(ctx.slice(0, min(len(ctx), 60)))
+        }
+      } else if (ln.starts_with("+fn ") or ln.starts_with("+function ") or ln.starts_with("+export ")) and len(touched_symbols) < 5 {
+        imut sig = ln.slice(1).split("\{")[0].trim()
+        if sig != "" and not (sig in touched_symbols) {
+          touched_symbols.push(sig.slice(0, min(len(sig), 60)))
+        }
+      }
+    }
+  }
+
+  // Determine scope from common folder or basename
+  mut scope = ""
+  if len(targets) == 1 {
+    scope = targets[0].split("/")[-1]
+  } else {
+    imut first_seg = targets[0].split("/")[0]
+    mut same_seg = true
+    for tf in targets {
+      if tf.split("/")[0] != first_seg { same_seg = false; break }
+    }
+    if same_seg and "/" in targets[0] { scope = first_seg }
+  }
+
+  mut verb = "Update"
+  if len(added_files) > 0 and len(modified_files) == 0 and len(deleted_files) == 0 {
+    verb = "Add"
+  } else if len(deleted_files) > 0 and len(added_files) == 0 and len(modified_files) == 0 {
+    verb = "Remove"
+  }
+
+  mut summary = ""
+  if len(targets) == 1 {
+    summary = "{verb} {targets[0]}"
+  } else if len(targets) <= 3 {
+    mut bnames = str[]
+    for tf in targets { bnames.push(tf.split("/")[-1]) }
+    summary = "{verb} " + bnames.join(", ")
+  } else if scope != "" {
+    summary = "{verb} {scope} ({len(targets)} files)"
+  } else {
+    summary = "{verb} {targets[0].split("/")[-1]} and {len(targets) - 1} other files"
+  }
+  if len(summary) > 72 { summary = summary.slice(0, 69) + "..." }
+
+  mut bullets = str[]
+  for af in added_files.slice(0, 4) { bullets.push("- Add `{af}`") }
+  for mf in modified_files.slice(0, 5) { bullets.push("- Update `{mf}`") }
+  for df in deleted_files.slice(0, 3) { bullets.push("- Remove `{df}`") }
+  if len(touched_symbols) > 0 {
+    bullets.push("")
+    bullets.push("Touched definitions: " + touched_symbols.slice(0, 3).join(", "))
+  }
+
+  return {
+    ok: true,
+    summary: summary,
+    description: bullets.join("\n")
+  }
+}

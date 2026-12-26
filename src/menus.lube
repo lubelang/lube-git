@@ -1,0 +1,129 @@
+// menus.lube - Complete 1:1 GitHub Desktop v4.0.1 macOS Native Menu Bar (`build-default-menu.ts`)
+fn build_native_menus(): List {
+  return [
+    {
+      title: "Lube Git",
+      items: [
+        {label: "About Lube Git", command: "app.about"},
+        {separator: true},
+        {label: "Settings…", key: ",", mods: ["cmd"], command: "app.preferences"},
+        {separator: true},
+        {label: "Install Command Line Tool…", command: "app.installCli"},
+        {separator: true},
+        {label: "Services", role: "services", submenu: []},
+        {separator: true},
+        {label: "Hide Lube Git", key: "h", mods: ["cmd"], selector: "hide:"},
+        {label: "Hide Others", key: "h", mods: ["cmd", "alt"], selector: "hideOtherApplications:"},
+        {label: "Show All", selector: "unhideAllApplications:"},
+        {separator: true},
+        {label: "Quit Lube Git", key: "q", mods: ["cmd"], command: "app.quit"}
+      ]
+    },
+    {
+      title: "File",
+      items: [
+        {label: "New Repository…", key: "n", mods: ["cmd"], command: "file.newRepo"},
+        {separator: true},
+        {label: "Add Local Repository…", key: "o", mods: ["cmd"], command: "file.addLocalRepo"},
+        {label: "Clone Repository…", key: "o", mods: ["cmd", "shift"], command: "file.cloneRepo"}
+      ]
+    },
+    {
+      title: "Edit",
+      items: [
+        {label: "Undo", key: "z", mods: ["cmd"], selector: "undo:"},
+        {label: "Redo", key: "z", mods: ["cmd", "shift"], selector: "redo:"},
+        {separator: true},
+        {label: "Cut", key: "x", mods: ["cmd"], selector: "cut:"},
+        {label: "Copy", key: "c", mods: ["cmd"], selector: "copy:"},
+        {label: "Paste", key: "v", mods: ["cmd"], selector: "paste:"},
+        {label: "Select All", key: "a", mods: ["cmd"], selector: "selectAll:"},
+        {separator: true},
+        {label: "Find", key: "f", mods: ["cmd"], command: "edit.find"}
+      ]
+    },
+    {
+      title: "View",
+      items: [
+        {label: "Show Changes", key: "1", mods: ["cmd"], command: "view.changes"},
+        {label: "Show History", key: "2", mods: ["cmd"], command: "view.history"},
+        {label: "Show Repository List", key: "t", mods: ["cmd"], command: "view.repoList"},
+        {label: "Show Branches List", key: "b", mods: ["cmd"], command: "view.branchList"},
+        {separator: true},
+        {label: "Go to Summary", key: "g", mods: ["cmd"], command: "view.goToSummary"},
+        {label: "Show / Hide Stashed Changes", key: "h", mods: ["ctrl"], command: "view.toggleStash"},
+        {label: "Toggle File Filter", key: "l", mods: ["cmd"], command: "view.toggleFileFilter"},
+        {separator: true},
+        {label: "Unified Diff", command: "view.unifiedDiff"},
+        {label: "Split Diff", command: "view.splitDiff"},
+        {label: "Hide Whitespace Changes", command: "view.toggleWhitespace"},
+        {separator: true},
+        {label: "Toggle Full Screen", key: "f", mods: ["cmd", "ctrl"], command: "window.fullscreen"},
+        {separator: true},
+        {label: "Reset Zoom", key: "0", mods: ["cmd"], command: "view.zoomReset"},
+        {label: "Zoom In", key: "=", mods: ["cmd"], command: "view.zoomIn"},
+        {label: "Zoom Out", key: "-", mods: ["cmd"], command: "view.zoomOut"}
+      ]
+    },
+    {
+      title: "Repository",
+      items: [
+        {label: "Push", key: "p", mods: ["cmd"], command: "repo.push"},
+        {label: "Pull", key: "p", mods: ["cmd", "shift"], command: "repo.pull"},
+        {label: "Fetch", key: "t", mods: ["cmd", "shift"], command: "repo.fetch"},
+        {label: "Remove…", key: "backspace", mods: ["cmd"], command: "repo.remove"},
+        {separator: true},
+        {label: "View on GitHub", key: "g", mods: ["cmd", "shift"], command: "repo.viewOnGitHub"},
+        {label: "Open in Terminal", key: "`", mods: ["ctrl"], command: "repo.openInShell"},
+        {label: "Show in Finder", key: "f", mods: ["cmd", "shift"], command: "repo.showInFinder"},
+        {label: "Open in Lube Code", key: "a", mods: ["cmd", "shift"], command: "repo.openInEditor"},
+        {separator: true},
+        {label: "Create Issue on GitHub", key: "i", mods: ["cmd"], command: "repo.createIssue"},
+        {separator: true},
+        {label: "Repository Settings…", command: "repo.settings"}
+      ]
+    },
+    {
+      title: "Branch",
+      items: [
+        {label: "New Branch…", key: "n", mods: ["cmd", "shift"], command: "branch.new"},
+        {label: "Rename…", key: "r", mods: ["cmd", "shift"], command: "branch.rename"},
+        {label: "Delete…", key: "d", mods: ["cmd", "shift"], command: "branch.delete"},
+        {separator: true},
+        {label: "Discard All Changes…", command: "branch.discardAll"},
+        {label: "Stash All Changes…", key: "s", mods: ["cmd", "shift"], command: "branch.stashAll"},
+        {separator: true},
+        {label: "Update from Default Branch", key: "u", mods: ["cmd", "shift"], command: "branch.updateFromDefault"},
+        {label: "Compare to Branch", key: "b", mods: ["cmd", "shift"], command: "branch.compare"},
+        {label: "Merge into Current Branch…", key: "m", mods: ["cmd", "shift"], command: "branch.merge"},
+        {label: "Squash and Merge into Current Branch…", key: "h", mods: ["cmd", "shift"], command: "branch.squashMerge"},
+        {label: "Rebase Current Branch…", key: "e", mods: ["cmd", "shift"], command: "branch.rebase"},
+        {separator: true},
+        {label: "Manage Worktrees…", key: "w", mods: ["cmd", "alt"], command: "branch.worktrees"},
+        {separator: true},
+        {label: "Compare on GitHub", key: "c", mods: ["cmd", "shift"], command: "branch.compareOnGitHub"},
+        {label: "View Branch on GitHub", command: "branch.viewOnGitHub"},
+        {label: "Create Pull Request", key: "r", mods: ["cmd"], command: "branch.createPR"}
+      ]
+    },
+    {
+      title: "Window",
+      items: [
+        {label: "Minimize", key: "m", mods: ["cmd"], command: "window.minimize"},
+        {label: "Zoom", command: "window.zoom"},
+        {label: "Close Window", key: "w", mods: ["cmd"], command: "window.close"},
+        {separator: true},
+        {label: "Bring All to Front", command: "window.front"}
+      ]
+    },
+    {
+      title: "Help",
+      items: [
+        {label: "Keyboard Shortcuts", key: "/", mods: ["cmd"], command: "help.shortcuts"},
+        {label: "Lube Git User Guides", command: "help.guides"},
+        {separator: true},
+        {label: "Show Logs in Finder", command: "help.showLogs"}
+      ]
+    }
+  ]
+}

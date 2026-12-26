@@ -1,0 +1,139 @@
+// state.lube - Persistent Preferences & Discovered Repositories (~/.lgit/)
+import fs
+import sys
+import lgit_os
+
+imut LGIT_VERSION = "0.1.0"
+
+fn lgit_home_dir(): str {
+  imut custom = sys.env("LGIT_HOME", "")
+  mut dir = ""
+  if custom != "" {
+    dir = custom
+  } else {
+    imut home = sys.env("HOME", "/tmp")
+    dir = "{home}/.lgit"
+  }
+  if not fs.exists(dir) { fs.make_dir(dir) }
+  return dir
+}
+
+fn default_preferences(): Object {
+  return {
+    theme: "dark",
+    diffMode: "unified",
+    hideWhitespace: false,
+    sidebarWidth: 290,
+    externalEditor: "Lube Code",
+    externalShell: "Terminal",
+    confirmDiscardChanges: true,
+    confirmRepositoryRemoval: true,
+    confirmForcePush: true,
+    uncommittedChangesStrategy: "ask",
+    defaultBranch: "main",
+    zoomFactor: 1.0,
+    repoAliases: {}
+  }
+}
+
+fn load_preferences(): Object {
+  imut base = default_preferences()
+  imut p = "{lgit_home_dir()}/preferences.json"
+  if not fs.exists(p) {
+    write_file(p, lgit_os.json_stringify(base, true) + "\n")
+    return base
+  }
+  mut merged = base
+  try {
+    imut parsed = lgit_os.json_parse(read_file(p), {})
+    if type(parsed) == "Object" {
+      for k, v in parsed { merged[k] = v }
+    }
+  } catch _ {}
+  return merged
+}
+
+fn save_preferences(prefs: Object) {
+  imut p = "{lgit_home_dir()}/preferences.json"
+  write_file(p, lgit_os.json_stringify(prefs, true) + "\n")
+}
+
+fn is_git_repo_dir(dir: str): Bool {
+  if dir == "" or not fs.exists(dir) or not fs.is_dir(dir) { return false }
+  if fs.exists("{dir}/.git") { return true }
+  return false
+}
+
+fn discover_initial_repositories(): List {
+  mut found = str[]
+  imut seeds = [
+    "/Volumes/1tb_External/dev/lube",
+    "/Volumes/1tb_External/dev/lube-code",
+    "/Volumes/1tb_External/dev/lube-editors",
+    "/Volumes/1tb_External/dev/lube-vscode"
+  ]
+  for s in seeds {
+    if is_git_repo_dir(s) {
+      found.push(s)
+    }
+  }
+  if fs.exists("/Volumes/1tb_External/dev") and fs.is_dir("/Volumes/1tb_External/dev") {
+    try {
+      for entry in fs.list_dir("/Volumes/1tb_External/dev") {
+        imut full = "/Volumes/1tb_External/dev/{entry}"
+        if is_git_repo_dir(full) and not (full in found) {
+          if len(found) < 20 { found.push(full) }
+        }
+      }
+    } catch _ {}
+  }
+  return found
+}
+
+fn load_saved_repositories(): List {
+  imut p = "{lgit_home_dir()}/repositories.json"
+  if not fs.exists(p) {
+    imut disc = discover_initial_repositories()
+    save_repositories(disc)
+    return disc
+  }
+  mut out = str[]
+  try {
+    imut parsed = lgit_os.json_parse(read_file(p), [])
+    if type(parsed) == "List" {
+      for item in parsed {
+        imut sp = str(item)
+        if sp != "" and fs.exists(sp) and fs.is_dir(sp) and not (sp in out) {
+          out.push(sp)
+        }
+      }
+    }
+  } catch _ {}
+  if len(out) == 0 {
+    out = discover_initial_repositories()
+    save_repositories(out)
+  }
+  return out
+}
+
+fn save_repositories(repos: List) {
+  imut p = "{lgit_home_dir()}/repositories.json"
+  write_file(p, lgit_os.json_stringify(repos, true) + "\n")
+}
+
+fn load_last_active_repo(repos: List): str {
+  imut p = "{lgit_home_dir()}/active_repo.txt"
+  if fs.exists(p) {
+    try {
+      imut cur = read_file(p).trim()
+      if cur != "" and is_git_repo_dir(cur) { return cur }
+    } catch _ {}
+  }
+  if len(repos) > 0 { return str(repos[0]) }
+  return ""
+}
+
+fn save_last_active_repo(repo: str) {
+  if repo == "" { return }
+  write_file("{lgit_home_dir()}/active_repo.txt", repo + "\n")
+}

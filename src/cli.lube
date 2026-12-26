@@ -1,0 +1,91 @@
+// cli.lube - `lgit` CLI Parser & Live Instance IPC Client
+import fs
+import net
+import sys
+import lgit_os
+
+fn parse_cli_args(raw_args: List): Object {
+  mut opts = {
+    mode: "gui",
+    dev: false,
+    web_only: false,
+    port: 0,
+    paths: str[],
+    clone_url: ""
+  }
+  mut i = 0
+  while i < len(raw_args) {
+    imut a = str(raw_args[i])
+    if a == "-v" or a == "--version" {
+      opts.mode = "version"
+    } else if a == "-h" or a == "--help" {
+      opts.mode = "help"
+    } else if a == "-s" or a == "--status" {
+      opts.mode = "status"
+    } else if a == "--dev" or a == "--hot" {
+      opts.dev = true
+    } else if a == "--web" {
+      opts.web_only = true
+    } else if a == "--port" and i + 1 < len(raw_args) {
+      i += 1
+      opts.port = Number(raw_args[i], 0)
+    } else if a == "clone" and i + 1 < len(raw_args) {
+      i += 1
+      opts.clone_url = str(raw_args[i])
+    } else if not a.starts_with("-") {
+      opts.paths.push(a)
+    }
+    i += 1
+  }
+  return opts
+}
+
+fn print_cli_version() {
+  print("Lube Git {LGIT_VERSION} (Pure Lube + C99 Native AppKit/WebKit)")
+}
+
+fn print_cli_help() {
+  print("Lube Git (lgit) v{LGIT_VERSION} — 100% GitHub Desktop in Lube + C99")
+  print("")
+  print("Usage:")
+  print("  lgit [repository-path]       Open Lube Git at repository")
+  print("  lgit clone <url-or-slug>     Open Lube Git Clone dialog for URL/repo")
+  print("  lgit --status                Show running Lube Git server status")
+  print("  lgit --version               Print Lube Git version")
+  print("  lgit --help                  Print CLI usage")
+}
+
+fn ipc_post_running(payload: Object): Object {
+  imut lock_p = "{lgit_home_dir()}/server.json"
+  if not fs.exists(lock_p) { return {ok: false} }
+  try {
+    imut info = lgit_os.json_parse(read_file(lock_p), {})
+    imut port = Number(get(info, "port", 0), 0)
+    if port <= 0 { return {ok: false} }
+    imut sock = net.tcp_connect("127.0.0.1", port)
+    imut body = lgit_os.json_stringify(payload)
+    imut req = "POST /api/ipc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {len(Bytes(body))}\r\nConnection: close\r\n\r\n{body}"
+    sock.send(Bytes(req))
+    mut resp = Bytes()
+    imut t0 = now()
+    while sock.is_open() and (now() - t0) < 1.2 {
+      net.poll([sock], 0.05)
+      imut chunk = sock.receive()
+      if len(chunk) > 0 { resp = resp + chunk }
+      else if len(resp) > 0 { break }
+    }
+    sock.close()
+    imut txt = resp.decode()
+    if "200 OK" in txt { return {ok: true, port: port} }
+  } catch _ {}
+  return {ok: false}
+}
+
+fn print_cli_status() {
+  imut r = ipc_post_running({action: "ping"})
+  if get(r, "ok", false) {
+    print("Lube Git v{LGIT_VERSION} is running on 127.0.0.1:{r.port}")
+  } else {
+    print("Lube Git is not currently running.")
+  }
+}

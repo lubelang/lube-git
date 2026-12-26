@@ -1,0 +1,19 @@
+# Compiled Lube standalone binary & C99 native plugins
+/lgit
+/plugins/
+*.dylib
+*.so
+*.dll
+*.o
+*.a
+*.dSYM/
+
+# Local development timelapse & release staging directories
+/timelapse/
+/dist/
+
+# macOS & editor temporary files
+.DS_Store
+._*
+*.swp
+*.log

@@ -1,0 +1,720 @@
+// server.lube - Complete Non-blocking HTTP + WebSocket RPC Server, Snapshot Engine & Hot-Reload Watcher
+import fs
+import net
+import sys
+import lgit_os
+
+fn pad_seq(n: Number): str {
+  if n < 10 { return "00{n}" }
+  if n < 100 { return "0{n}" }
+  return str(n)
+}
+
+fn content_type_for(path: str): str {
+  if path.ends_with(".html") { return "text/html; charset=utf-8" }
+  if path.ends_with(".css") { return "text/css; charset=utf-8" }
+  if path.ends_with(".js") or path.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+  if path.ends_with(".json") { return "application/json; charset=utf-8" }
+  if path.ends_with(".svg") { return "image/svg+xml" }
+  if path.ends_with(".png") { return "image/png" }
+  if path.ends_with(".jpg") or path.ends_with(".jpeg") { return "image/jpeg" }
+  if path.ends_with(".gif") { return "image/gif" }
+  return "text/plain; charset=utf-8"
+}
+
+fn url_decode_str(s: str): str {
+  mut out = Bytes()
+  imut b = Bytes(s)
+  mut i = 0
+  while i < len(b) {
+    imut c = b[i]
+    if c == 37 and i + 2 < len(b) {
+      imut h1 = b[i + 1]
+      imut h2 = b[i + 2]
+      mut v1 = -1
+      mut v2 = -1
+      if h1 >= 48 and h1 <= 57 { v1 = h1 - 48 }
+      else if h1 >= 65 and h1 <= 70 { v1 = h1 - 55 }
+      else if h1 >= 97 and h1 <= 102 { v1 = h1 - 87 }
+      if h2 >= 48 and h2 <= 57 { v2 = h2 - 48 }
+      else if h2 >= 65 and h2 <= 70 { v2 = h2 - 55 }
+      else if h2 >= 97 and h2 <= 102 { v2 = h2 - 87 }
+      if v1 >= 0 and v2 >= 0 {
+        out.push(v1 * 16 + v2)
+        i += 3
+        continue
+      }
+    } else if c == 43 {
+      out.push(32)
+      i += 1
+      continue
+    }
+    out.push(c)
+    i += 1
+  }
+  return out.decode()
+}
+
+fn parse_query_params(qs: str): Object {
+  mut out = {}
+  if qs == "" { return out }
+  for pair in qs.split("&") {
+    if pair == "" { continue }
+    imut eq = pair.index_of("=")
+    if eq >= 0 {
+      imut k = url_decode_str(pair.slice(0, eq))
+      imut v = url_decode_str(pair.slice(eq + 1))
+      out[k] = v
+    } else {
+      out[url_decode_str(pair)] = "1"
+    }
+  }
+  return out
+}
+
+fn send_http_response(sock, status: Number, status_text: str, ctype: str, body) {
+  mut raw_body = Bytes()
+  if type(body) == "Bytes" {
+    raw_body = body
+  } else {
+    raw_body = Bytes(str(body))
+  }
+  imut head = "HTTP/1.1 {status} {status_text}\r\n" +
+              "Content-Type: {ctype}\r\n" +
+              "Content-Length: {len(raw_body)}\r\n" +
+              "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+              "Connection: close\r\n\r\n"
+  sock.send(Bytes(head) + raw_body)
+  sock.close()
+}
+
+fn ws_broadcast(&app, payload: Object) {
+  imut frame = lgit_os.ws_encode(lgit_os.json_stringify(payload))
+  for c in app.clients {
+    if c.is_ws and c.sock.is_open() {
+      c.sock.send(frame)
+    }
+  }
+}
+
+fn ws_send_client(client, payload: Object) {
+  if client.is_ws and client.sock.is_open() {
+    client.sock.send(lgit_os.ws_encode(lgit_os.json_stringify(payload)))
+  }
+}
+
+fn capture_timelapse_frame(&app, label: str, target_wid: Number = 0): Object {
+  mut wid = app.win_id
+  if target_wid > 0 { wid = target_wid }
+  if wid <= 0 {
+    return {ok: false, error: "No native window active"}
+  }
+  imut tdir = "{app.app_dir}/timelapse"
+  if not fs.exists(tdir) { fs.make_dir(tdir) }
+  app.snap_seq += 1
+  imut seq_s = pad_seq(app.snap_seq)
+  mut clean_lbl = label.replace(" ", "_").replace("/", "_").replace("-", "_")
+  if clean_lbl == "" { clean_lbl = "edit" }
+  imut fname = "frame_{seq_s}_{clean_lbl}.png"
+  imut fpath = "{tdir}/{fname}"
+  imut ok = lgit_os.window_snapshot(wid, fpath, 1920)
+  return {ok: ok, seq: app.snap_seq, file: fpath, name: fname, winId: wid}
+}
+
+fn write_server_lock(port: Number, repo: str) {
+  imut info = {
+    pid: sys.pid(),
+    port: port,
+    activeRepo: repo,
+    startedAt: time()
+  }
+  write_file("{lgit_home_dir()}/server.json", lgit_os.json_stringify(info, true) + "\n")
+}
+
+fn build_repo_summaries(&app): List {
+  mut summaries = []
+  imut aliases = get(app.prefs, "repoAliases", {})
+  for rp in app.repos {
+    mut s = repo_summary(rp)
+    if type(aliases) == "Object" and has(aliases, rp) and str(aliases[rp]).trim() != "" {
+      s["alias"] = str(aliases[rp]).trim()
+    } else {
+      s["alias"] = ""
+    }
+    summaries.push(s)
+  }
+  return summaries
+}
+
+fn build_init_payload(&app): Object {
+  // If current active_repo has 0 changes on initial boot and lube-code has active changes, prefer lube-code so real changes show!
+  imut hide_ws = get(app.prefs, "hideWhitespace", false) == true
+  imut gstate = git_full_state(app.active_repo, hide_ws)
+  mut first_diff = {path: "", hunks: []}
+  imut gfiles = get(gstate, "files", [])
+  if len(gfiles) > 0 {
+    imut f0 = gfiles[0]
+    first_diff = git_working_file_diff(app.active_repo, str(get(f0, "path", "")), str(get(f0, "kind", "modified")), hide_ws, 3)
+  }
+  if app.win_id > 0 {
+    imut rname = str(get(gstate, "name", "Lube Git"))
+    lgit_os.window_set_title(app.win_id, "{rname} — Lube Git")
+  }
+  return {
+    type: "init",
+    version: LGIT_VERSION,
+    prefs: app.prefs,
+    repos: build_repo_summaries(&app),
+    activeRepo: app.active_repo,
+    git: gstate,
+    firstDiff: first_diff,
+    branches: git_list_branches(app.active_repo),
+    account: app.account,
+    cloneUrlPending: app.clone_url_pending,
+    menus: build_native_menus(),
+    hotCount: app.hot_count
+  }
+}
+
+fn activate_repository(&app, repo_path: str): Object {
+  if repo_path == "" or not fs.exists(repo_path) or not fs.is_dir(repo_path) {
+    return {ok: false, error: "Folder does not exist: {repo_path}"}
+  }
+  mut real_p = sys.realpath(repo_path)
+  if real_p == "" { real_p = repo_path }
+  if not (real_p in app.repos) {
+    app.repos.push(real_p)
+    save_repositories(app.repos)
+  }
+  app.active_repo = real_p
+  save_last_active_repo(real_p)
+  write_server_lock(app.port, real_p)
+  return {ok: true, init: build_init_payload(&app)}
+}
+
+fn handle_ws_rpc(&app, &client, msg: Object) {
+  imut req_id = get(msg, "id", 0)
+  imut method = str(get(msg, "method", ""))
+  imut params = get(msg, "params", {})
+  imut hide_ws = get(app.prefs, "hideWhitespace", false) == true
+  mut result = {ok: true}
+
+  if method == "app.init" or method == "git.refresh" {
+    result = build_init_payload(&app)
+  } else if method == "repo.switch" {
+    result = activate_repository(&app, str(get(params, "path", "")))
+  } else if method == "repo.addLocal" {
+    mut p = str(get(params, "path", "")).trim()
+    if p == "" {
+      mut def_dir = "/Volumes/1tb_External/dev"
+      if not fs.exists(def_dir) { def_dir = sys.env("HOME", "") }
+      imut picked = lgit_os.dialog_open({title: "Add Local Repository", files: false, folders: true, multiple: false, defaultPath: def_dir})
+      if len(picked) > 0 { p = str(picked[0]) }
+    }
+    if p != "" {
+      if not is_git_repo_dir(p) {
+        result = {ok: false, error: "The directory '{p}' does not appear to be a Git repository.", notGitDir: p}
+      } else {
+        result = activate_repository(&app, p)
+      }
+    } else {
+      result = {ok: false, cancelled: true}
+    }
+  } else if method == "repo.browseFolder" {
+    mut def_dir = str(get(params, "defaultPath", "/Volumes/1tb_External/dev"))
+    if not fs.exists(def_dir) { def_dir = sys.env("HOME", "") }
+    imut picked = lgit_os.dialog_open({title: str(get(params, "title", "Choose Folder")), files: false, folders: true, multiple: false, defaultPath: def_dir})
+    if len(picked) > 0 { result = {ok: true, path: str(picked[0])} }
+    else { result = {ok: false} }
+  } else if method == "repo.create" {
+    imut cr = git_create_new_repository(
+      str(get(params, "localPath", "")),
+      str(get(params, "name", "")),
+      str(get(params, "description", "")),
+      get(params, "initReadme", false) == true,
+      str(get(params, "gitignore", "None")),
+      str(get(params, "license", "None")),
+      str(get(app.prefs, "defaultBranch", "main"))
+    )
+    if get(cr, "ok", false) {
+      result = activate_repository(&app, str(cr.path))
+    } else {
+      result = cr
+    }
+  } else if method == "repo.clone" {
+    imut cl = git_clone_repository(str(get(params, "url", "")), str(get(params, "localPath", "")))
+    if get(cl, "ok", false) {
+      app.clone_url_pending = ""
+      result = activate_repository(&app, str(cl.path))
+    } else {
+      result = cl
+    }
+  } else if method == "repo.remove" {
+    imut target = str(get(params, "path", app.active_repo))
+    imut move_trash = get(params, "moveToTrash", false) == true
+    app.repos = app.repos.filter(fn(x) => x != target)
+    save_repositories(app.repos)
+    if move_trash and target != "" and fs.exists(target) {
+      imut home = sys.env("HOME", "")
+      if home != "" and fs.exists("{home}/.Trash") {
+        imut base_n = target.split("/")[-1]
+        sys.run(["mv", target, "{home}/.Trash/{base_n}-{int(time())}"], {cwd: sys.cwd()})
+      }
+    }
+    if app.active_repo == target {
+      if len(app.repos) > 0 { app.active_repo = str(app.repos[0]) }
+      else { app.active_repo = "" }
+      save_last_active_repo(app.active_repo)
+    }
+    result = {ok: true, init: build_init_payload(&app)}
+  } else if method == "repo.setAlias" {
+    imut target = str(get(params, "path", app.active_repo))
+    imut alias_v = str(get(params, "alias", "")).trim()
+    mut aliases = get(app.prefs, "repoAliases", {})
+    if type(aliases) != "Object" { aliases = {} }
+    aliases[target] = alias_v
+    app.prefs["repoAliases"] = aliases
+    save_preferences(app.prefs)
+    result = {ok: true, init: build_init_payload(&app)}
+  } else if method == "repo.setRemote" {
+    result = git_set_remote_url(app.active_repo, str(get(params, "url", "")))
+  } else if method == "repo.getGitignore" {
+    result = {ok: true, content: git_read_gitignore(app.active_repo)}
+  } else if method == "repo.saveGitignore" {
+    result = git_save_gitignore(app.active_repo, str(get(params, "content", "")))
+  } else if method == "git.fileDiff" {
+    imut ctx_n = Number(get(params, "contextLines", 3), 3)
+    result = git_working_file_diff(
+      app.active_repo,
+      str(get(params, "path", "")),
+      str(get(params, "kind", "modified")),
+      hide_ws,
+      ctx_n
+    )
+  } else if method == "git.commit" {
+    result = git_commit_changes(
+      app.active_repo,
+      str(get(params, "summary", "")),
+      str(get(params, "description", "")),
+      get(params, "coAuthors", []),
+      get(params, "amend", false) == true,
+      get(params, "selectedFiles", []),
+      get(params, "partialLines", {})
+    )
+  } else if method == "git.undoCommit" {
+    result = git_undo_last_commit(app.active_repo)
+  } else if method == "git.discardFiles" {
+    result = git_discard_files(app.active_repo, get(params, "paths", []))
+  } else if method == "git.discardAll" {
+    result = git_discard_all(app.active_repo)
+  } else if method == "git.discardLines" {
+    result = git_discard_selected_lines(
+      app.active_repo,
+      str(get(params, "path", "")),
+      str(get(params, "kind", "modified")),
+      get(params, "lineKeys", [])
+    )
+  } else if method == "git.resolveConflict" {
+    result = git_resolve_conflict_file(app.active_repo, str(get(params, "path", "")), str(get(params, "side", "mark")))
+  } else if method == "git.continueOperation" {
+    result = git_continue_merge_or_rebase(app.active_repo)
+  } else if method == "git.getIdentityConfig" {
+    result = git_identity_details(app.active_repo)
+  } else if method == "git.ignorePattern" {
+    result = git_add_gitignore(app.active_repo, str(get(params, "pattern", "")))
+  } else if method == "stash.create" {
+    result = git_stash_create(app.active_repo, str(get(params, "message", "")))
+  } else if method == "stash.detail" {
+    result = git_stash_detail(app.active_repo, str(get(params, "ref", "stash@\{0}")))
+  } else if method == "stash.fileDiff" {
+    result = git_stash_file_diff(app.active_repo, str(get(params, "ref", "stash@\{0}")), str(get(params, "path", "")))
+  } else if method == "stash.restore" {
+    result = git_stash_restore(app.active_repo, str(get(params, "ref", "stash@\{0}")), get(params, "pop", true) == true)
+  } else if method == "stash.drop" {
+    result = git_stash_drop(app.active_repo, str(get(params, "ref", "stash@\{0}")))
+  } else if method == "branch.list" {
+    result = git_list_branches(app.active_repo)
+  } else if method == "branch.checkout" {
+    result = git_checkout_branch(app.active_repo, str(get(params, "branch", "")), str(get(params, "strategy", "bring")))
+  } else if method == "branch.create" {
+    result = git_create_branch(app.active_repo, str(get(params, "name", "")), str(get(params, "base", "")))
+  } else if method == "branch.rename" {
+    result = git_rename_branch(app.active_repo, str(get(params, "oldName", "")), str(get(params, "newName", "")))
+  } else if method == "branch.delete" {
+    result = git_delete_branch(app.active_repo, str(get(params, "name", "")), get(params, "deleteRemote", false) == true)
+  } else if method == "branch.merge" {
+    result = git_merge_branch(app.active_repo, str(get(params, "source", "")), get(params, "squash", false) == true)
+  } else if method == "branch.rebase" {
+    result = git_rebase_branch(app.active_repo, str(get(params, "onto", "")))
+  } else if method == "branch.abort" {
+    result = git_abort_merge_or_rebase(app.active_repo)
+  } else if method == "branch.compare" {
+    result = git_compare_branches(app.active_repo, str(get(params, "base", "")), str(get(params, "target", "")))
+  } else if method == "worktree.list" {
+    result = {ok: true, worktrees: git_list_worktrees(app.active_repo)}
+  } else if method == "worktree.add" {
+    result = git_add_worktree(app.active_repo, str(get(params, "path", "")), str(get(params, "branch", "")))
+  } else if method == "worktree.remove" {
+    result = git_remove_worktree(app.active_repo, str(get(params, "path", "")))
+  } else if method == "history.log" {
+    result = {
+      ok: true,
+      commits: git_history_log(
+        app.active_repo,
+        Number(get(params, "limit", 120), 120),
+        str(get(params, "query", "")),
+        str(get(params, "branch", ""))
+      )
+    }
+  } else if method == "history.commitDetail" {
+    result = git_commit_detail(app.active_repo, str(get(params, "sha", "")))
+  } else if method == "history.commitFileDiff" {
+    result = git_commit_file_diff(app.active_repo, str(get(params, "sha", "")), str(get(params, "path", "")), hide_ws)
+  } else if method == "history.cherryPick" {
+    result = git_cherry_pick_commit(app.active_repo, str(get(params, "sha", "")))
+  } else if method == "history.revert" {
+    result = git_revert_commit(app.active_repo, str(get(params, "sha", "")))
+  } else if method == "history.reset" {
+    result = git_reset_to_commit(app.active_repo, str(get(params, "sha", "")), str(get(params, "mode", "mixed")))
+  } else if method == "history.createTag" {
+    result = git_create_tag(app.active_repo, str(get(params, "name", "")), str(get(params, "sha", "HEAD")), str(get(params, "message", "")))
+  } else if method == "history.deleteTag" {
+    result = git_delete_tag(app.active_repo, str(get(params, "name", "")), get(params, "deleteRemote", false) == true)
+  } else if method == "history.checkoutCommit" {
+    result = git_checkout_commit(app.active_repo, str(get(params, "sha", "")))
+  } else if method == "history.rangeDetail" {
+    result = git_commit_range_detail(app.active_repo, str(get(params, "oldest", "")), str(get(params, "newest", "")))
+  } else if method == "history.rangeFileDiff" {
+    result = git_commit_range_file_diff(app.active_repo, str(get(params, "baseRef", "")), str(get(params, "newest", "")), str(get(params, "path", "")), hide_ws)
+  } else if method == "history.squashCommits" {
+    result = git_squash_recent_commits(app.active_repo, str(get(params, "baseParent", "")), str(get(params, "summary", "")), str(get(params, "description", "")))
+  } else if method == "sync.fetch" {
+    result = git_fetch_origin(app.active_repo)
+  } else if method == "sync.pull" {
+    result = git_pull_origin(app.active_repo, get(params, "rebase", false) == true)
+  } else if method == "sync.push" {
+    result = git_push_origin(app.active_repo, get(params, "force", false) == true, get(params, "tags", true) == true)
+  } else if method == "gh.account" {
+    app.account = gh_account_status()
+    result = app.account
+  } else if method == "gh.repos" {
+    result = {ok: true, repos: gh_list_user_repos()}
+  } else if method == "gh.prs" {
+    result = {ok: true, prs: gh_list_pull_requests(app.active_repo)}
+  } else if method == "gh.checkoutPr" {
+    result = gh_checkout_pr(app.active_repo, Number(get(params, "number", 0), 0))
+  } else if method == "gh.createPr" {
+    result = gh_create_pull_request(
+      app.active_repo,
+      str(get(params, "title", "")),
+      str(get(params, "body", "")),
+      str(get(params, "base", "")),
+      get(params, "draft", false) == true
+    )
+  } else if method == "gh.publishRepo" {
+    result = gh_publish_repository(
+      app.active_repo,
+      str(get(params, "name", "")),
+      str(get(params, "description", "")),
+      get(params, "isPrivate", true) == true,
+      str(get(params, "org", ""))
+    )
+  } else if method == "gh.prChecks" {
+    result = {ok: true, checks: gh_pr_check_runs(app.active_repo, Number(get(params, "number", 0), 0))}
+  } else if method == "help.openLogs" {
+    lgit_os.reveal_in_finder(lgit_home_dir())
+    result = {ok: true}
+  } else if method == "ai.generateCommit" {
+    result = generate_ai_commit_message(app.active_repo, get(params, "selectedFiles", []))
+  } else if method == "prefs.save" {
+    for k, v in params { app.prefs[k] = v }
+    save_preferences(app.prefs)
+    if app.win_id > 0 and has(params, "theme") {
+      imut th = str(params["theme"])
+      lgit_os.window_set_appearance(app.win_id, th != "light")
+    }
+    result = {ok: true, prefs: app.prefs}
+  } else if method == "git.setIdentity" {
+    result = {
+      ok: true,
+      user: git_set_user_identity(
+        app.active_repo,
+        str(get(params, "name", "")),
+        str(get(params, "email", "")),
+        get(params, "global", true) == true
+      )
+    }
+  } else if method == "shell.openEditor" {
+    mut target = str(get(params, "path", app.active_repo))
+    if target != "" and not target.starts_with("/") { target = "{app.active_repo}/{target}" }
+    result = launch_external_editor(str(get(app.prefs, "externalEditor", "Lube Code")), target)
+  } else if method == "shell.openTerminal" {
+    result = launch_external_shell(str(get(app.prefs, "externalShell", "Terminal")), app.active_repo)
+  } else if method == "shell.revealFinder" {
+    mut target = str(get(params, "path", app.active_repo))
+    if target != "" and not target.starts_with("/") { target = "{app.active_repo}/{target}" }
+    lgit_os.reveal_in_finder(target)
+    result = {ok: true}
+  } else if method == "shell.openUrl" {
+    lgit_os.open_url(str(get(params, "url", "")))
+    result = {ok: true}
+  } else if method == "clipboard.copy" {
+    lgit_os.clipboard_set(str(get(params, "text", "")))
+    result = {ok: true}
+  } else if method == "cli.install" {
+    imut bin_src = "/Applications/Lube Git.app/Contents/Resources/app/bin/lgit"
+    mut src_path = bin_src
+    if not fs.exists(src_path) { src_path = "{app.app_dir}/lgit" }
+    imut home = sys.env("HOME", "")
+    mut installed_to = ""
+    if home != "" {
+      if not fs.exists("{home}/.local/bin") { fs.make_dir("{home}/.local/bin") }
+      sys.run(["ln", "-sf", src_path, "{home}/.local/bin/lgit"], {cwd: sys.cwd()})
+      installed_to = "{home}/.local/bin/lgit"
+    }
+    if fs.exists("/opt/homebrew/bin") {
+      imut r = sys.run(["ln", "-sf", src_path, "/opt/homebrew/bin/lgit"], {cwd: sys.cwd()})
+      if r.code == 0 { installed_to = "/opt/homebrew/bin/lgit" }
+    }
+    result = {ok: installed_to != "", path: installed_to}
+  }
+
+  ws_send_client(client, {type: "rpc_result", id: req_id, result: result})
+}
+
+fn handle_http_request(&app, &client, head: str, body_bytes: Bytes) {
+  imut lines = head.split("\r\n")
+  if len(lines) == 0 {
+    client.sock.close()
+    return
+  }
+  imut req_parts = lines[0].split(" ")
+  if len(req_parts) < 2 {
+    client.sock.close()
+    return
+  }
+  imut http_method = req_parts[0]
+  imut raw_url = req_parts[1]
+  mut url_path = raw_url
+  mut query_str = ""
+  imut q_idx = raw_url.index_of("?")
+  if q_idx >= 0 {
+    url_path = raw_url.slice(0, q_idx)
+    query_str = raw_url.slice(q_idx + 1)
+  }
+
+  mut is_upgrade = false
+  mut ws_key = ""
+  for hln in lines {
+    imut low = hln.lower()
+    if low.starts_with("upgrade:") and "websocket" in low {
+      is_upgrade = true
+    } else if low.starts_with("sec-websocket-key:") {
+      ws_key = hln.slice(18).trim()
+    }
+  }
+  if is_upgrade and ws_key != "" {
+    imut accept = lgit_os.ws_accept_key(ws_key)
+    imut hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+              "Upgrade: websocket\r\n" +
+              "Connection: Upgrade\r\n" +
+              "Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    client.sock.send(Bytes(hs))
+    client.is_ws = true
+    client.buf = body_bytes
+    ws_send_client(client, build_init_payload(&app))
+    return
+  }
+
+  if url_path == "/api/status" {
+    send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify({
+      ok: true,
+      version: LGIT_VERSION,
+      port: app.port,
+      activeRepo: app.active_repo,
+      snapSeq: app.snap_seq,
+      hotCount: app.hot_count,
+      clients: len(app.clients)
+    }))
+    return
+  }
+
+  if url_path == "/api/snapshot" {
+    imut qp = parse_query_params(query_str)
+    imut lbl = str(get(qp, "label", "edit"))
+    imut wid = Number(get(qp, "wid", 0), 0)
+    imut snap = capture_timelapse_frame(&app, lbl, wid)
+    send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify(snap))
+    return
+  }
+
+  if url_path == "/api/eval" and http_method == "POST" {
+    imut js_code = body_bytes.decode()
+    mut ok = false
+    if app.win_id > 0 and js_code != "" {
+      ok = lgit_os.window_eval(app.win_id, js_code)
+    }
+    send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify({ok: ok}))
+    return
+  }
+
+  if url_path == "/api/ipc" and http_method == "POST" {
+    imut body_obj = lgit_os.json_parse(body_bytes.decode(), {})
+    imut act = str(get(body_obj, "action", ""))
+    if act == "ping" {
+      send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify({ok: true, activeRepo: app.active_repo}))
+      return
+    }
+    if act == "quit" {
+      app.running = false
+      send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify({ok: true}))
+      return
+    }
+    if act == "open" {
+      imut rpath = str(get(body_obj, "path", ""))
+      if rpath != "" {
+        activate_repository(&app, rpath)
+        ws_broadcast(&app, build_init_payload(&app))
+      }
+      if app.win_id > 0 { lgit_os.window_action(app.win_id, "focus") }
+      send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify({ok: true, activeRepo: app.active_repo}))
+      return
+    }
+    send_http_response(client.sock, 200, "OK", "application/json", lgit_os.json_stringify({ok: true}))
+    return
+  }
+
+  mut rel_ui = url_path
+  if rel_ui == "/" { rel_ui = "/index.html" }
+  if ".." in rel_ui {
+    send_http_response(client.sock, 403, "Forbidden", "text/plain", "Forbidden")
+    return
+  }
+  imut disk_path = "{app.app_dir}/ui{rel_ui}"
+  if fs.exists(disk_path) and not fs.is_dir(disk_path) {
+    send_http_response(client.sock, 200, "OK", content_type_for(disk_path), fs.read_bytes(disk_path))
+    return
+  }
+  send_http_response(client.sock, 404, "Not Found", "text/plain", "Not found: {url_path}")
+}
+
+fn step_server(&app) {
+  for s in app.server_sock.accept() {
+    app.clients.push({sock: s, is_ws: false, buf: Bytes()})
+  }
+
+  mut i = 0
+  while i < len(app.clients) {
+    mut c = app.clients[i]
+    if not c.sock.is_open() {
+      i += 1
+      continue
+    }
+    imut incoming = c.sock.receive()
+    if len(incoming) > 0 {
+      c.buf = c.buf + incoming
+      if not c.is_ws {
+        imut raw_txt = c.buf.decode()
+        imut sep_idx = raw_txt.index_of("\r\n\r\n")
+        if sep_idx >= 0 {
+          imut head = raw_txt.slice(0, sep_idx)
+          imut head_byte_len = len(Bytes(head + "\r\n\r\n"))
+          imut rest = c.buf.slice(head_byte_len)
+          mut need_len = 0
+          for hln in head.split("\r\n") {
+            if hln.lower().starts_with("content-length:") {
+              need_len = Number(hln.slice(15).trim(), 0)
+            }
+          }
+          if len(rest) >= need_len {
+            handle_http_request(&app, &c, head, rest)
+          }
+        }
+      }
+      if c.is_ws and len(c.buf) > 0 {
+        imut dec = lgit_os.ws_decode(c.buf)
+        if dec.consumed > 0 {
+          c.buf = c.buf.slice(dec.consumed)
+          for fr in dec.frames {
+            if fr.opcode == 8 {
+              c.sock.close()
+            } else if fr.opcode == 9 {
+              c.sock.send(lgit_os.ws_encode(fr.data, 10))
+            } else if fr.opcode == 1 and fr.text != "" {
+              try {
+                imut msg = lgit_os.json_parse(fr.text, {})
+                handle_ws_rpc(&app, &c, msg)
+              } catch err {
+                print("lgit rpc error:", err)
+              }
+            }
+          }
+        }
+      }
+    }
+    app.clients[i] = c
+    i += 1
+  }
+
+  app.clients = app.clients.filter(fn(c) => c.sock.is_open())
+}
+
+fn scan_ui_mtimes(ui_dir: str): Object {
+  mut m = {}
+  if not fs.exists(ui_dir) { return m }
+  for name in fs.list_dir(ui_dir) {
+    imut full = "{ui_dir}/{name}"
+    if not fs.is_dir(full) {
+      m[name] = lgit_os.mtime_ms(full)
+    }
+  }
+  return m
+}
+
+fn poll_hot_reload(&app) {
+  imut t = now()
+  if t - app.last_hot_check < 0.16 { return }
+  app.last_hot_check = t
+
+  mut lube_changed = str[]
+  try {
+    lube_changed = hot_reload()
+  } catch err {
+    print("hot_reload error:", err)
+  }
+  if len(lube_changed) > 0 {
+    app.hot_count += 1
+    app.account = gh_account_status()
+    if app.win_id > 0 {
+      try { lgit_os.menu_set(build_native_menus()) } catch _ {}
+    }
+    ws_broadcast(&app, build_init_payload(&app))
+  }
+
+  imut cur_ui = scan_ui_mtimes("{app.app_dir}/ui")
+  mut css_changed = str[]
+  mut js_changed = str[]
+  for fname, mt in cur_ui {
+    imut prev_mt = get(app.ui_mtimes, fname, 0)
+    if prev_mt > 0 and mt > prev_mt {
+      if fname.ends_with(".css") {
+        css_changed.push(fname)
+      } else {
+        js_changed.push(fname)
+      }
+    }
+  }
+  app.ui_mtimes = cur_ui
+
+  if len(css_changed) > 0 and len(js_changed) == 0 {
+    app.hot_count += 1
+    ws_broadcast(&app, {type: "hot_reload", target: "css", files: css_changed, count: app.hot_count})
+  } else if len(js_changed) > 0 {
+    app.hot_count += 1
+    if app.win_id > 0 {
+      lgit_os.window_action(app.win_id, "reload")
+    } else {
+      ws_broadcast(&app, {type: "hot_reload", target: "ui", files: js_changed + css_changed, count: app.hot_count})
+    }
+  }
+}

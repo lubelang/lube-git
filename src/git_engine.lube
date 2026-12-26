@@ -1,0 +1,1651 @@
+// git_engine.lube - Real Git Operations Engine (Part 1: Status, Remotes, Config, Last Commit)
+import fs
+import sys
+import lgit_os
+
+fn parse_github_slug(remote_url: str): Object {
+  mut u = remote_url.trim()
+  if u == "" { return {isGitHub: false, owner: "", name: "", webUrl: ""} }
+  if u.ends_with(".git") { u = u.slice(0, len(u) - 4) }
+  if u.starts_with("git@github.com:") {
+    imut rest = u.slice(15)
+    imut parts = rest.split("/")
+    if len(parts) >= 2 {
+      return {isGitHub: true, owner: parts[0], name: parts[1], webUrl: "https://github.com/{parts[0]}/{parts[1]}"}
+    }
+  }
+  if "github.com/" in u {
+    imut after = u.split("github.com/")[-1]
+    imut parts = after.split("/")
+    if len(parts) >= 2 {
+      return {isGitHub: true, owner: parts[0], name: parts[1], webUrl: "https://github.com/{parts[0]}/{parts[1]}"}
+    }
+  }
+  return {isGitHub: false, owner: "", name: "", webUrl: u}
+}
+
+fn git_remote_url(repo_path: str): str {
+  if not is_git_repo_dir(repo_path) { return "" }
+  imut r = sys.run(["git", "remote", "get-url", "origin"], {cwd: repo_path})
+  if r.code == 0 { return r.stdout.trim() }
+  imut r2 = sys.run(["git", "remote"], {cwd: repo_path})
+  if r2.code == 0 {
+    imut first = r2.stdout.trim().split("\n")[0].trim()
+    if first != "" {
+      imut r3 = sys.run(["git", "remote", "get-url", first], {cwd: repo_path})
+      if r3.code == 0 { return r3.stdout.trim() }
+    }
+  }
+  return ""
+}
+
+fn repo_summary(repo_path: str): Object {
+  if repo_path == "" or not fs.exists(repo_path) or not fs.is_dir(repo_path) {
+    imut fallback_n = repo_path.split("/")[-1]
+    return {path: repo_path, name: fallback_n, owner: "", remoteUrl: "", webUrl: "", isGitHub: false, isPrivate: false, isFork: false, missing: true}
+  }
+  imut name = repo_path.split("/")[-1]
+  imut rurl = git_remote_url(repo_path)
+  imut gh = parse_github_slug(rurl)
+  mut disp_name = name
+  if gh.name != "" { disp_name = gh.name }
+  return {
+    path: repo_path,
+    name: disp_name,
+    folderName: name,
+    owner: gh.owner,
+    slug: if_slug(gh.owner, disp_name),
+    remoteUrl: rurl,
+    webUrl: gh.webUrl,
+    isGitHub: gh.isGitHub,
+    isPrivate: false,
+    isFork: false,
+    missing: not is_git_repo_dir(repo_path)
+  }
+}
+
+fn if_slug(owner: str, name: str): str {
+  if owner != "" { return "{owner}/{name}" }
+  return name
+}
+
+fn git_user_identity(repo_path: str): Object {
+  mut cwd = repo_path
+  if not is_git_repo_dir(cwd) { cwd = sys.cwd() }
+  imut rn = sys.run(["git", "config", "user.name"], {cwd: cwd})
+  imut re = sys.run(["git", "config", "user.email"], {cwd: cwd})
+  return {
+    name: rn.stdout.trim(),
+    email: re.stdout.trim()
+  }
+}
+
+fn git_set_user_identity(repo_path: str, name: str, email: str, global_scope: Bool = true): Object {
+  mut cwd = repo_path
+  if not is_git_repo_dir(cwd) { cwd = sys.cwd() }
+  if global_scope {
+    if name.trim() != "" { sys.run(["git", "config", "--global", "user.name", name.trim()], {cwd: cwd}) }
+    if email.trim() != "" { sys.run(["git", "config", "--global", "user.email", email.trim()], {cwd: cwd}) }
+    // If clearing local overrides:
+    sys.run(["git", "config", "--local", "--unset", "user.name"], {cwd: cwd})
+    sys.run(["git", "config", "--local", "--unset", "user.email"], {cwd: cwd})
+  } else {
+    if name.trim() != "" { sys.run(["git", "config", "--local", "user.name", name.trim()], {cwd: cwd}) }
+    if email.trim() != "" { sys.run(["git", "config", "--local", "user.email", email.trim()], {cwd: cwd}) }
+  }
+  return git_user_identity(repo_path)
+}
+
+fn git_identity_details(repo_path: str): Object {
+  mut cwd = repo_path
+  if not is_git_repo_dir(cwd) { cwd = sys.cwd() }
+  imut gn = sys.run(["git", "config", "--global", "user.name"], {cwd: cwd}).stdout.trim()
+  imut ge = sys.run(["git", "config", "--global", "user.email"], {cwd: cwd}).stdout.trim()
+  imut ln = sys.run(["git", "config", "--local", "user.name"], {cwd: cwd}).stdout.trim()
+  imut le = sys.run(["git", "config", "--local", "user.email"], {cwd: cwd}).stdout.trim()
+  return {
+    globalName: gn,
+    globalEmail: ge,
+    localName: ln,
+    localEmail: le,
+    hasLocal: (ln != "" or le != "")
+  }
+}
+
+fn git_detect_default_branch(repo_path: str): str {
+  imut r = sys.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD"], {cwd: repo_path})
+  if r.code == 0 {
+    imut ref = r.stdout.trim()
+    if ref != "" { return ref.split("/")[-1] }
+  }
+  imut b = sys.run(["git", "branch", "--list", "main", "master"], {cwd: repo_path})
+  if "main" in b.stdout { return "main" }
+  if "master" in b.stdout { return "master" }
+  return "main"
+}
+
+fn git_last_commit_info(repo_path: str): Object {
+  imut fmt = "%H%x1f%h%x1f%an%x1f%ae%x1f%ar%x1f%s%x1f%b"
+  imut r = sys.run(["git", "log", "-n", "1", "--pretty=format:{fmt}"], {cwd: repo_path})
+  if r.code != 0 or r.stdout.trim() == "" {
+    return {exists: false, sha: "", shortSha: "", author: "", email: "", relativeDate: "", summary: "", body: "", isPushed: false}
+  }
+  imut parts = r.stdout.split("\x1f")
+  if len(parts) < 6 {
+    return {exists: false, sha: "", shortSha: "", author: "", email: "", relativeDate: "", summary: "", body: "", isPushed: false}
+  }
+  mut body = ""
+  if len(parts) >= 7 { body = parts.slice(6).join("\x1f").trim() }
+  // Check if HEAD is already in upstream
+  mut pushed = false
+  imut up = sys.run(["git", "branch", "-r", "--contains", "HEAD"], {cwd: repo_path})
+  if up.code == 0 and up.stdout.trim() != "" { pushed = true }
+  return {
+    exists: true,
+    sha: parts[0].trim(),
+    shortSha: parts[1].trim(),
+    author: parts[2].trim(),
+    email: parts[3].trim(),
+    relativeDate: parts[4].trim(),
+    summary: parts[5].trim(),
+    body: body,
+    isPushed: pushed
+  }
+}
+
+fn git_stash_list(repo_path: str): List {
+  if not is_git_repo_dir(repo_path) { return [] }
+  imut fmt = "%gd%x1f%H%x1f%ar%x1f%gs"
+  imut r = sys.run(["git", "stash", "list", "--pretty=format:{fmt}"], {cwd: repo_path})
+  if r.code != 0 or r.stdout.trim() == "" { return [] }
+  mut out = []
+  mut idx = 0
+  for ln in r.stdout.split("\n") {
+    if ln.trim() == "" { continue }
+    imut p = ln.split("\x1f")
+    if len(p) >= 4 {
+      imut msg = p[3].trim()
+      mut branch_from = ""
+      if msg.starts_with("WIP on ") or msg.starts_with("On ") {
+        imut after_on = msg.split("On ")[-1]
+        branch_from = after_on.split(":")[0].trim()
+      }
+      out.push({
+        index: idx,
+        ref: p[0].trim(),
+        sha: p[1].trim(),
+        relativeDate: p[2].trim(),
+        message: msg,
+        branch: branch_from
+      })
+      idx += 1
+    }
+  }
+  return out
+}
+
+fn git_full_state(repo_path: str, hide_ws: Bool = false): Object {
+  if not is_git_repo_dir(repo_path) {
+    return {
+      isRepo: false,
+      path: repo_path,
+      name: repo_path.split("/")[-1],
+      branch: "",
+      defaultBranch: "main",
+      upstream: "",
+      ahead: 0,
+      behind: 0,
+      hasRemote: false,
+      remoteUrl: "",
+      webUrl: "",
+      files: [],
+      stashes: [],
+      lastCommit: {exists: false},
+      inRebase: false,
+      inMerge: false,
+      user: git_user_identity(repo_path)
+    }
+  }
+
+  imut summary = repo_summary(repo_path)
+  imut res = sys.run(["git", "status", "--porcelain=v1", "-b", "-uall"], {cwd: repo_path})
+  mut branch = "HEAD"
+  mut upstream = ""
+  mut ahead = 0
+  mut behind = 0
+  mut files = []
+
+  if res.code == 0 {
+    for line in res.stdout.split("\n") {
+      if len(line) < 3 { continue }
+      if line.starts_with("## ") {
+        imut head_info = line.slice(3)
+        if head_info.starts_with("No commits yet on ") {
+          branch = head_info.slice(18).split(" ")[0].trim()
+        } else {
+          imut lr = head_info.split("...")
+          branch = lr[0].split(" ")[0].trim()
+          if len(lr) >= 2 {
+            upstream = lr[1].split(" ")[0].trim()
+          }
+          if "ahead " in head_info {
+            imut ap = head_info.split("ahead ")[1].split(",")[0].split("]")[0]
+            ahead = Number(ap.trim(), 0)
+          }
+          if "behind " in head_info {
+            imut bp = head_info.split("behind ")[1].split(",")[0].split("]")[0]
+            behind = Number(bp.trim(), 0)
+          }
+        }
+        continue
+      }
+
+      imut x = line.slice(0, 1)
+      imut y = line.slice(1, 2)
+      mut raw_path = line.slice(3)
+      if raw_path.starts_with("\"") and raw_path.ends_with("\"") and len(raw_path) >= 2 {
+        raw_path = raw_path.slice(1, len(raw_path) - 1)
+      }
+      mut old_path = ""
+      mut path = raw_path
+      if " -> " in raw_path {
+        imut rp = raw_path.split(" -> ")
+        old_path = rp[0].trim()
+        path = rp[-1].trim()
+      }
+
+      mut kind = "modified"
+      if (x == "U" or y == "U") or (x == "A" and y == "A") or (x == "D" and y == "D") {
+        kind = "conflicted"
+      } else if x == "?" and y == "?" {
+        kind = "new"
+      } else if x == "A" or y == "A" {
+        kind = "new"
+      } else if x == "D" or y == "D" {
+        kind = "deleted"
+      } else if x == "R" or y == "R" {
+        kind = "renamed"
+      } else if x == "C" or y == "C" {
+        kind = "copied"
+      } else {
+        kind = "modified"
+      }
+
+      files.push({
+        path: path,
+        oldPath: old_path,
+        kind: kind,
+        xy: "{x}{y}",
+        staged: (x != " " and x != "?"),
+        unstaged: (y != " ")
+      })
+    }
+  }
+
+  imut in_rebase = fs.exists("{repo_path}/.git/rebase-merge") or fs.exists("{repo_path}/.git/rebase-apply")
+  imut in_merge = fs.exists("{repo_path}/.git/MERGE_HEAD")
+
+  return {
+    isRepo: true,
+    path: repo_path,
+    name: summary.name,
+    owner: summary.owner,
+    slug: summary.slug,
+    isGitHub: summary.isGitHub,
+    branch: branch,
+    defaultBranch: git_detect_default_branch(repo_path),
+    upstream: upstream,
+    ahead: ahead,
+    behind: behind,
+    hasRemote: summary.remoteUrl != "",
+    remoteUrl: summary.remoteUrl,
+    webUrl: summary.webUrl,
+    files: files,
+    stashes: git_stash_list(repo_path),
+    lastCommit: git_last_commit_info(repo_path),
+    inRebase: in_rebase,
+    inMerge: in_merge,
+    user: git_user_identity(repo_path)
+  }
+}
+
+fn is_image_ext(path: str): Bool {
+  imut low = path.lower()
+  return low.ends_with(".png") or low.ends_with(".jpg") or low.ends_with(".jpeg") or low.ends_with(".gif") or low.ends_with(".svg") or low.ends_with(".webp") or low.ends_with(".ico")
+}
+
+fn image_mime_for(path: str): str {
+  imut low = path.lower()
+  if low.ends_with(".png") { return "image/png" }
+  if low.ends_with(".jpg") or low.ends_with(".jpeg") { return "image/jpeg" }
+  if low.ends_with(".gif") { return "image/gif" }
+  if low.ends_with(".svg") { return "image/svg+xml" }
+  if low.ends_with(".webp") { return "image/webp" }
+  return "application/octet-stream"
+}
+
+fn parse_unified_patch_hunks(patch_text: str): Object {
+  mut hunks = []
+  mut total_adds = 0
+  mut total_dels = 0
+  mut is_binary = false
+  if "Binary files " in patch_text or "GIT binary patch" in patch_text {
+    is_binary = true
+  }
+  if patch_text.trim() == "" or is_binary {
+    return {isBinary: is_binary, additions: 0, deletions: 0, hunks: []}
+  }
+
+  imut raw_lines = patch_text.split("\n")
+  mut cur_hunk = {}
+  mut has_hunk = false
+  mut old_ln = 0
+  mut new_ln = 0
+  mut h_idx = -1
+  mut r_idx = 0
+
+  for raw in raw_lines {
+    if raw.starts_with("@@ ") {
+      if has_hunk {
+        hunks.push(cur_hunk)
+      }
+      h_idx += 1
+      r_idx = 0
+      // Parse @@ -oldStart[,oldCount] +newStart[,newCount] @@ context
+      imut parts = raw.split(" ")
+      mut os = 1
+      mut oc = 0
+      mut ns = 1
+      mut nc = 0
+      if len(parts) >= 3 {
+        imut op = parts[1].slice(1).split(",")
+        os = Number(op[0], 1)
+        oc = 1
+        if len(op) >= 2 { oc = Number(op[1], 1) }
+        imut np = parts[2].slice(1).split(",")
+        ns = Number(np[0], 1)
+        nc = 1
+        if len(np) >= 2 { nc = Number(np[1], 1) }
+      }
+      old_ln = os
+      new_ln = ns
+      cur_hunk = {
+        index: h_idx,
+        header: raw,
+        oldStart: os,
+        oldCount: oc,
+        newStart: ns,
+        newCount: nc,
+        lines: []
+      }
+      has_hunk = true
+      continue
+    }
+    if not has_hunk { continue }
+    if raw == "" { continue }
+    if raw.starts_with("\\ No newline at end of file") {
+      cur_hunk.lines.push({
+        key: "{h_idx}:{r_idx}",
+        type: "meta",
+        oldLine: 0,
+        newLine: 0,
+        text: raw
+      })
+      r_idx += 1
+      continue
+    }
+    imut prefix = raw.slice(0, 1)
+    imut content = raw.slice(1)
+    if prefix == "+" {
+      total_adds += 1
+      cur_hunk.lines.push({
+        key: "+:0:{new_ln}",
+        type: "add",
+        oldLine: 0,
+        newLine: new_ln,
+        text: content
+      })
+      new_ln += 1
+      r_idx += 1
+    } else if prefix == "-" {
+      total_dels += 1
+      cur_hunk.lines.push({
+        key: "-:{old_ln}:0",
+        type: "del",
+        oldLine: old_ln,
+        newLine: 0,
+        text: content
+      })
+      old_ln += 1
+      r_idx += 1
+    } else if prefix == " " {
+      cur_hunk.lines.push({
+        key: "c:{old_ln}:{new_ln}",
+        type: "ctx",
+        oldLine: old_ln,
+        newLine: new_ln,
+        text: content
+      })
+      old_ln += 1
+      new_ln += 1
+      r_idx += 1
+    }
+  }
+  if has_hunk {
+    hunks.push(cur_hunk)
+  }
+  return {isBinary: false, additions: total_adds, deletions: total_dels, hunks: hunks}
+}
+
+fn git_working_file_diff(repo_path: str, rel_path: str, kind: str = "modified", hide_ws: Bool = false, ctx_lines: Number = 3): Object {
+  if not is_git_repo_dir(repo_path) or rel_path == "" {
+    return {path: rel_path, kind: kind, isBinary: false, isImage: false, additions: 0, deletions: 0, hunks: [], rawPatch: ""}
+  }
+  imut full_p = "{repo_path}/{rel_path}"
+
+  // Image diff support (2-up / side-by-side before & after)
+  if is_image_ext(rel_path) {
+    imut mime = image_mime_for(rel_path)
+    mut new_b64 = ""
+    mut new_size = 0
+    if fs.exists(full_p) and not fs.is_dir(full_p) {
+      try {
+        imut nb = fs.read_bytes(full_p)
+        new_size = len(nb)
+        new_b64 = "data:{mime};base64," + lgit_os.base64_encode(nb)
+      } catch _ {}
+    }
+    mut old_b64 = ""
+    mut old_size = 0
+    imut tmp_old = "{lgit_home_dir()}/tmp_old_img"
+    imut sh_res = sys.run(["sh", "-c", "git show \"HEAD:$1\" > \"$2\" 2>/dev/null", "--", rel_path, tmp_old], {cwd: repo_path})
+    if sh_res.code == 0 and fs.exists(tmp_old) {
+      try {
+        imut ob = fs.read_bytes(tmp_old)
+        old_size = len(ob)
+        if old_size > 0 {
+          old_b64 = "data:{mime};base64," + lgit_os.base64_encode(ob)
+        }
+      } catch _ {}
+    }
+    return {
+      path: rel_path,
+      kind: kind,
+      isBinary: true,
+      isImage: true,
+      mime: mime,
+      oldImage: old_b64,
+      newImage: new_b64,
+      oldSize: old_size,
+      newSize: new_size,
+      additions: 0,
+      deletions: 0,
+      hunks: [],
+      rawPatch: ""
+    }
+  }
+
+  // Check if HEAD exists
+  imut head_chk = sys.run(["git", "rev-parse", "--verify", "HEAD"], {cwd: repo_path})
+  imut has_head = head_chk.code == 0
+
+  // Check if file is tracked in HEAD or index
+  mut is_untracked = false
+  if kind == "new" {
+    imut ls_chk = sys.run(["git", "ls-files", "--error-unmatch", "--", rel_path], {cwd: repo_path})
+    if ls_chk.code != 0 { is_untracked = true }
+  }
+
+  mut patch_txt = ""
+  if is_untracked {
+    if fs.exists(full_p) and not fs.is_dir(full_p) {
+      imut raw_b = fs.read_bytes(full_p)
+      // Binary check on first 1024 bytes
+      mut bin_found = false
+      mut bi = 0
+      imut chk_n = min(len(raw_b), 1024)
+      while bi < chk_n {
+        if raw_b[bi] == 0 { bin_found = true; break }
+        bi += 1
+      }
+      if bin_found {
+        return {path: rel_path, kind: kind, isBinary: true, isImage: false, newSize: len(raw_b), additions: 0, deletions: 0, hunks: [], rawPatch: ""}
+      }
+      imut content = raw_b.decode()
+      mut flines = content.split("\n")
+      if len(flines) > 0 and flines[-1] == "" {
+        flines = flines.slice(0, len(flines) - 1)
+      }
+      mut p_lines = [
+        "diff --git a/{rel_path} b/{rel_path}",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/{rel_path}",
+        "@@ -0,0 +1,{len(flines)} @@"
+      ]
+      for fl in flines {
+        p_lines.push("+{fl}")
+      }
+      patch_txt = p_lines.join("\n") + "\n"
+    }
+  } else {
+    mut d_args = ["git", "diff", "-U{ctx_lines}"]
+    if hide_ws { d_args.push("-w") }
+    if has_head { d_args.push("HEAD") }
+    d_args.push("--")
+    d_args.push(rel_path)
+    imut dres = sys.run(d_args, {cwd: repo_path})
+    patch_txt = dres.stdout
+    if patch_txt.trim() == "" and not has_head {
+      imut dres2 = sys.run(["git", "diff", "--cached", "-U{ctx_lines}", "--", rel_path], {cwd: repo_path})
+      patch_txt = dres2.stdout
+    }
+  }
+
+  imut parsed = parse_unified_patch_hunks(patch_txt)
+  return {
+    path: rel_path,
+    kind: kind,
+    isBinary: parsed.isBinary,
+    isImage: false,
+    additions: parsed.additions,
+    deletions: parsed.deletions,
+    hunks: parsed.hunks,
+    rawPatch: patch_txt
+  }
+}
+
+fn build_filtered_patch(diff_obj: Object, selected_keys: List): str {
+  imut rel_path = str(get(diff_obj, "path", ""))
+  imut raw_patch = str(get(diff_obj, "rawPatch", ""))
+  imut is_new_file = "--- /dev/null" in raw_patch
+
+  mut header_lines = str[]
+  for ln in raw_patch.split("\n") {
+    if ln.starts_with("@@ ") { break }
+    if ln != "" { header_lines.push(ln) }
+  }
+  if len(header_lines) == 0 {
+    if is_new_file {
+      header_lines = [
+        "diff --git a/{rel_path} b/{rel_path}",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/{rel_path}"
+      ]
+    } else {
+      header_lines = [
+        "diff --git a/{rel_path} b/{rel_path}",
+        "--- a/{rel_path}",
+        "+++ b/{rel_path}"
+      ]
+    }
+  }
+
+  mut out_hunks = str[]
+  mut new_offset_delta = 0
+
+  for h in get(diff_obj, "hunks", []) {
+    mut body_lines = str[]
+    mut has_change = false
+    mut old_cnt = 0
+    mut new_cnt = 0
+
+    for ln in get(h, "lines", []) {
+      imut t = str(get(ln, "type", ""))
+      imut k = str(get(ln, "key", ""))
+      imut txt = str(get(ln, "text", ""))
+      imut is_sel = (k in selected_keys)
+
+      if t == "ctx" {
+        body_lines.push(" {txt}")
+        old_cnt += 1
+        new_cnt += 1
+      } else if t == "add" {
+        if is_sel {
+          body_lines.push("+{txt}")
+          new_cnt += 1
+          has_change = true
+        }
+      } else if t == "del" {
+        if is_sel {
+          body_lines.push("-{txt}")
+          old_cnt += 1
+          has_change = true
+        } else {
+          // Unselected deletion stays in the index as unchanged context
+          body_lines.push(" {txt}")
+          old_cnt += 1
+          new_cnt += 1
+        }
+      }
+    }
+
+    if has_change {
+      imut os = Number(get(h, "oldStart", 1), 1)
+      mut ns = Number(get(h, "newStart", 1), 1)
+      if is_new_file {
+        out_hunks.push("@@ -0,0 +1,{new_cnt} @@")
+      } else {
+        ns = os + new_offset_delta
+        out_hunks.push("@@ -{os},{old_cnt} +{ns},{new_cnt} @@")
+      }
+      for bl in body_lines { out_hunks.push(bl) }
+      new_offset_delta += (new_cnt - old_cnt)
+    }
+  }
+
+  if len(out_hunks) == 0 { return "" }
+  return (header_lines + out_hunks).join("\n") + "\n"
+}
+
+fn git_commit_changes(repo_path: str, summary: str, description: str, co_authors: List, amend: Bool, selected_files: List, partial_lines: Object): Object {
+  if not is_git_repo_dir(repo_path) {
+    return {ok: false, error: "Not a valid Git repository"}
+  }
+  if summary.trim() == "" and not amend {
+    return {ok: false, error: "Commit summary is required"}
+  }
+  if len(selected_files) == 0 and not amend {
+    return {ok: false, error: "Select at least one changed file to commit"}
+  }
+
+  imut cur_state = git_full_state(repo_path, false)
+  imut all_files = get(cur_state, "files", [])
+  imut head_chk = sys.run(["git", "rev-parse", "--verify", "HEAD"], {cwd: repo_path})
+  imut has_head = head_chk.code == 0
+
+  mut has_partial = false
+  for fp in selected_files {
+    if has(partial_lines, fp) {
+      has_partial = true
+      break
+    }
+  }
+
+  if len(selected_files) == len(all_files) and not has_partial {
+    sys.run(["git", "add", "-A"], {cwd: repo_path})
+  } else {
+    if has_head {
+      sys.run(["git", "reset", "HEAD", "--quiet"], {cwd: repo_path})
+    } else {
+      sys.run(["git", "rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "."], {cwd: repo_path})
+    }
+
+    for fobj in all_files {
+      imut fp = str(get(fobj, "path", ""))
+      if not (fp in selected_files) { continue }
+
+      if has(partial_lines, fp) {
+        imut sel_keys = partial_lines[fp]
+        imut fdiff = git_working_file_diff(repo_path, fp, str(get(fobj, "kind", "modified")), false, 3)
+        imut patch_str = build_filtered_patch(fdiff, sel_keys)
+        if patch_str != "" {
+          imut pfile = "{lgit_home_dir()}/tmp_partial.patch"
+          write_file(pfile, patch_str)
+          imut ares = sys.run(["git", "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", pfile], {cwd: repo_path})
+          if ares.code != 0 {
+            return {ok: false, error: "Partial line staging failed for {fp}: {ares.stderr.trim()}"}
+          }
+        }
+      } else {
+        mut add_paths = [fp]
+        imut old_p = str(get(fobj, "oldPath", ""))
+        if old_p != "" { add_paths.push(old_p) }
+        sys.run(["git", "add", "-A", "--"] + add_paths, {cwd: repo_path})
+      }
+    }
+  }
+
+  mut full_body = description.trim()
+  mut trailers = str[]
+  for ca in co_authors {
+    imut ca_str = str(ca).trim()
+    if ca_str != "" {
+      if ca_str.lower().starts_with("co-authored-by:") {
+        trailers.push(ca_str)
+      } else {
+        trailers.push("Co-authored-by: {ca_str}")
+      }
+    }
+  }
+  if len(trailers) > 0 {
+    if full_body != "" {
+      full_body = full_body + "\n\n" + trailers.join("\n")
+    } else {
+      full_body = trailers.join("\n")
+    }
+  }
+
+  mut c_args = ["git", "commit"]
+  if amend { c_args.push("--amend") }
+  c_args.push("-m")
+  c_args.push(summary.trim())
+  if full_body != "" {
+    c_args.push("-m")
+    c_args.push(full_body)
+  }
+
+  imut cres = sys.run(c_args, {cwd: repo_path})
+  if cres.code != 0 {
+    return {ok: false, error: (cres.stderr + "\n" + cres.stdout).trim()}
+  }
+  return {
+    ok: true,
+    output: cres.stdout.trim(),
+    git: git_full_state(repo_path, false)
+  }
+}
+
+fn git_undo_last_commit(repo_path: str): Object {
+  imut r = sys.run(["git", "reset", "--soft", "HEAD~1"], {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: r.stderr.trim()}
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_discard_files(repo_path: str, paths: List): Object {
+  if not is_git_repo_dir(repo_path) { return {ok: false, error: "Invalid repo"} }
+  for p in paths {
+    imut sp = str(p)
+    if sp == "" { continue }
+    sys.run(["git", "reset", "HEAD", "--", sp], {cwd: repo_path})
+    imut co = sys.run(["git", "checkout", "--", sp], {cwd: repo_path})
+    if co.code != 0 {
+      imut full = "{repo_path}/{sp}"
+      if fs.exists(full) and not fs.is_dir(full) {
+        try { fs.remove_file(full) } catch _ {}
+      }
+    }
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_discard_all(repo_path: str): Object {
+  if not is_git_repo_dir(repo_path) { return {ok: false, error: "Invalid repo"} }
+  sys.run(["git", "reset", "--hard", "HEAD"], {cwd: repo_path})
+  sys.run(["git", "clean", "-fd"], {cwd: repo_path})
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn build_reverse_working_patch(diff_obj: Object, discard_keys: List): str {
+  // Builds a forward patch containing ONLY the lines to be reverse-applied (`git apply -R`) to the working tree!
+  // Unlike index staging, lines NOT being discarded must ALREADY match the current working tree:
+  //   - Non-discarded 'add' lines exist in the working tree -> emit them as context ' ' lines!
+  //   - Non-discarded 'del' lines do NOT exist in the working tree -> omit them completely!
+  //   - Discarded 'add' lines exist in the working tree and should be removed by -R -> emit as '+'!
+  //   - Discarded 'del' lines are missing in working tree and should be restored by -R -> emit as '-'!
+  imut rel_path = str(get(diff_obj, "path", ""))
+  mut header_lines = [
+    "diff --git a/{rel_path} b/{rel_path}",
+    "--- a/{rel_path}",
+    "+++ b/{rel_path}"
+  ]
+  mut out_hunks = str[]
+  mut rev_delta = 0
+  for h in get(diff_obj, "hunks", []) {
+    mut body = str[]
+    mut has_target = false
+    mut old_cnt = 0
+    mut new_cnt = 0
+    imut ns = Number(get(h, "newStart", 1), 1)
+    for ln in get(h, "lines", []) {
+      imut t = str(get(ln, "type", ""))
+      imut k = str(get(ln, "key", ""))
+      imut txt = str(get(ln, "text", ""))
+      imut is_disc = (k in discard_keys)
+      if t == "ctx" {
+        body.push(" {txt}")
+        old_cnt += 1
+        new_cnt += 1
+      } else if t == "add" {
+        if is_disc {
+          body.push("+{txt}")
+          new_cnt += 1
+          has_target = true
+        } else {
+          body.push(" {txt}")
+          old_cnt += 1
+          new_cnt += 1
+        }
+      } else if t == "del" {
+        if is_disc {
+          body.push("-{txt}")
+          old_cnt += 1
+          has_target = true
+        }
+      }
+    }
+    if has_target {
+      imut target_os = ns + rev_delta
+      out_hunks.push("@@ -{target_os},{old_cnt} +{ns},{new_cnt} @@")
+      for bl in body { out_hunks.push(bl) }
+      rev_delta += (old_cnt - new_cnt)
+    }
+  }
+  if len(out_hunks) == 0 { return "" }
+  return (header_lines + out_hunks).join("\n") + "\n"
+}
+
+fn git_discard_selected_lines(repo_path: str, rel_path: str, kind: str, line_keys: List): Object {
+  if not is_git_repo_dir(repo_path) or rel_path == "" or len(line_keys) == 0 {
+    return {ok: false, error: "No diff lines selected to discard"}
+  }
+  imut fdiff = git_working_file_diff(repo_path, rel_path, kind, false, 3)
+  // Special case: untracked new file -> delete selected lines directly from disk file
+  if "--- /dev/null" in str(get(fdiff, "rawPatch", "")) {
+    imut full_p = "{repo_path}/{rel_path}"
+    if fs.exists(full_p) {
+      mut kept = str[]
+      for h in get(fdiff, "hunks", []) {
+        for ln in get(h, "lines", []) {
+          if not (str(get(ln, "key", "")) in line_keys) {
+            kept.push(str(get(ln, "text", "")))
+          }
+        }
+      }
+      if len(kept) == 0 {
+        try { fs.remove_file(full_p) } catch _ {}
+      } else {
+        write_file(full_p, kept.join("\n") + "\n")
+      }
+    }
+    return {ok: true, git: git_full_state(repo_path, false)}
+  }
+  imut patch_str = build_reverse_working_patch(fdiff, line_keys)
+  if patch_str == "" {
+    return {ok: false, error: "Could not construct discard patch"}
+  }
+  imut pfile = "{lgit_home_dir()}/tmp_discard.patch"
+  write_file(pfile, patch_str)
+  // Sync index for that file if staged, then reverse-apply to working tree
+  sys.run(["git", "reset", "HEAD", "--", rel_path], {cwd: repo_path})
+  imut r = sys.run(["git", "apply", "--reverse", "--unidiff-zero", "--whitespace=nowarn", pfile], {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: "Line discard failed: {r.stderr.trim()}"}
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_resolve_conflict_file(repo_path: str, rel_path: str, side: str): Object {
+  if not is_git_repo_dir(repo_path) or rel_path == "" {
+    return {ok: false, error: "Invalid conflicted file"}
+  }
+  if side == "ours" {
+    sys.run(["git", "checkout", "--ours", "--", rel_path], {cwd: repo_path})
+    sys.run(["git", "add", "--", rel_path], {cwd: repo_path})
+  } else if side == "theirs" {
+    sys.run(["git", "checkout", "--theirs", "--", rel_path], {cwd: repo_path})
+    sys.run(["git", "add", "--", rel_path], {cwd: repo_path})
+  } else if side == "mark" {
+    sys.run(["git", "add", "--", rel_path], {cwd: repo_path})
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_continue_merge_or_rebase(repo_path: str): Object {
+  if fs.exists("{repo_path}/.git/rebase-merge") or fs.exists("{repo_path}/.git/rebase-apply") {
+    imut r = sys.run(["sh", "-c", "GIT_EDITOR=true git rebase --continue"], {cwd: repo_path})
+    if r.code != 0 { return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)} }
+    return {ok: true, git: git_full_state(repo_path, false)}
+  }
+  if fs.exists("{repo_path}/.git/MERGE_HEAD") {
+    imut r = sys.run(["sh", "-c", "GIT_EDITOR=true git commit --no-edit"], {cwd: repo_path})
+    if r.code != 0 { return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)} }
+    return {ok: true, git: git_full_state(repo_path, false)}
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_add_gitignore(repo_path: str, pattern: str): Object {
+  if not is_git_repo_dir(repo_path) or pattern.trim() == "" {
+    return {ok: false, error: "Invalid pattern"}
+  }
+  imut gi_path = "{repo_path}/.gitignore"
+  mut existing = ""
+  if fs.exists(gi_path) {
+    try { existing = read_file(gi_path) } catch _ {}
+  }
+  imut pat = pattern.trim()
+  mut lines = existing.split("\n")
+  if not (pat in lines) {
+    if existing != "" and not existing.ends_with("\n") {
+      existing += "\n"
+    }
+    existing += pat + "\n"
+    write_file(gi_path, existing)
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_read_gitignore(repo_path: str): str {
+  imut gi_path = "{repo_path}/.gitignore"
+  if fs.exists(gi_path) {
+    try { return read_file(gi_path) } catch _ {}
+  }
+  return ""
+}
+
+fn git_save_gitignore(repo_path: str, content: str): Object {
+  imut gi_path = "{repo_path}/.gitignore"
+  write_file(gi_path, content)
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+// =========================================================================
+// Part 3: History, Branches, Stash, Merge/Rebase, Tags, Sync & Worktrees
+// =========================================================================
+
+fn parse_decorations(raw_decor: str): Object {
+  mut branches = str[]
+  mut tags = str[]
+  mut is_head = false
+  if raw_decor.trim() == "" {
+    return {isHead: false, branches: branches, tags: tags}
+  }
+  for item in raw_decor.split(",") {
+    imut t = item.trim()
+    if t == "" { continue }
+    if t.starts_with("HEAD -> ") {
+      is_head = true
+      branches.push(t.slice(8).trim())
+    } else if t == "HEAD" {
+      is_head = true
+    } else if t.starts_with("tag: ") {
+      tags.push(t.slice(5).trim())
+    } else if not t.ends_with("/HEAD") {
+      branches.push(t)
+    }
+  }
+  return {isHead: is_head, branches: branches, tags: tags}
+}
+
+fn git_history_log(repo_path: str, limit: Number = 120, query: str = "", branch_ref: str = ""): List {
+  if not is_git_repo_dir(repo_path) { return [] }
+  imut fmt = "%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%D%x1f%s"
+  mut argv = ["git", "log", "-n", str(limit), "--pretty=format:{fmt}"]
+  if query.trim() != "" {
+    argv.push("-i")
+    argv.push("--grep={query.trim()}")
+  }
+  if branch_ref.trim() != "" {
+    argv.push(branch_ref.trim())
+  }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 or r.stdout.trim() == "" {
+    // Fallback if query matched author or SHA instead of commit message
+    if query.trim() != "" {
+      imut qlow = query.trim().lower()
+      imut r2 = sys.run(["git", "log", "-n", "250", "--pretty=format:{fmt}"], {cwd: repo_path})
+      if r2.code != 0 { return [] }
+      mut filtered = []
+      for ln in r2.stdout.split("\n") {
+        if ln.trim() == "" { continue }
+        if qlow in ln.lower() {
+          imut c = parse_log_line(ln)
+          if get(c, "sha", "") != "" { filtered.push(c) }
+        }
+      }
+      return filtered
+    }
+    return []
+  }
+  mut commits = []
+  for ln in r.stdout.split("\n") {
+    if ln.trim() == "" { continue }
+    imut c = parse_log_line(ln)
+    if get(c, "sha", "") != "" { commits.push(c) }
+  }
+  return commits
+}
+
+fn parse_log_line(ln: str): Object {
+  imut p = ln.split("\x1f")
+  if len(p) < 9 { return {sha: ""} }
+  imut dec = parse_decorations(p[7])
+  mut parents = str[]
+  for pr in p[2].trim().split(" ") {
+    if pr.trim() != "" { parents.push(pr.trim()) }
+  }
+  return {
+    sha: p[0].trim(),
+    shortSha: p[1].trim(),
+    parents: parents,
+    author: p[3].trim(),
+    email: p[4].trim(),
+    dateIso: p[5].trim(),
+    relativeDate: p[6].trim(),
+    isHead: dec.isHead,
+    branches: dec.branches,
+    tags: dec.tags,
+    summary: p.slice(8).join("\x1f").trim()
+  }
+}
+
+fn git_commit_detail(repo_path: str, sha: str): Object {
+  if not is_git_repo_dir(repo_path) or sha.trim() == "" {
+    return {ok: false, error: "Invalid commit"}
+  }
+  imut fmt = "%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%D%x1f%s%x1f%b"
+  imut r = sys.run(["git", "show", "-s", "--pretty=format:{fmt}", sha], {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: r.stderr.trim()}
+  }
+  imut p = r.stdout.split("\x1f")
+  if len(p) < 9 {
+    return {ok: false, error: "Unable to parse commit header"}
+  }
+  imut dec = parse_decorations(p[7])
+  mut body = ""
+  if len(p) >= 10 { body = p.slice(9).join("\x1f").trim() }
+  mut parents = str[]
+  for pr in p[2].trim().split(" ") {
+    if pr.trim() != "" { parents.push(pr.trim()) }
+  }
+
+  // Changed files with status & numstat
+  imut ns = sys.run(["git", "diff-tree", "--no-commit-id", "-r", "--numstat", "-M", "--root", sha], {cwd: repo_path})
+  imut st = sys.run(["git", "diff-tree", "--no-commit-id", "-r", "--name-status", "-M", "--root", sha], {cwd: repo_path})
+
+  mut kind_map = {}
+  mut old_map = {}
+  for sln in st.stdout.split("\n") {
+    if sln.trim() == "" { continue }
+    imut cols = sln.split("\t")
+    if len(cols) >= 2 {
+      imut code = cols[0].slice(0, 1)
+      mut fpath = cols[-1].trim()
+      if len(cols) >= 3 { old_map[fpath] = cols[1].trim() }
+      mut k = "modified"
+      if code == "A" { k = "new" }
+      else if code == "D" { k = "deleted" }
+      else if code == "R" { k = "renamed" }
+      else if code == "C" { k = "copied" }
+      kind_map[fpath] = k
+    }
+  }
+
+  mut files = []
+  mut total_add = 0
+  mut total_del = 0
+  for nln in ns.stdout.split("\n") {
+    if nln.trim() == "" { continue }
+    imut cols = nln.split("\t")
+    if len(cols) >= 3 {
+      imut add_n = Number(cols[0], 0)
+      imut del_n = Number(cols[1], 0)
+      mut fp = cols.slice(2).join("\t").trim()
+      // Handle rename notation like src/{old => new}.c or old => new
+      if " => " in fp and not has(kind_map, fp) {
+        if "\{" in fp and "}" in fp {
+          imut b1 = fp.index_of("\{")
+          imut b2 = fp.index_of("}")
+          imut pre = fp.slice(0, b1)
+          imut post = fp.slice(b2 + 1)
+          imut mid = fp.slice(b1 + 1, b2).split(" => ")
+          fp = (pre + mid[-1] + post).replace("//", "/")
+        } else {
+          fp = fp.split(" => ")[-1].trim()
+        }
+      }
+      total_add += add_n
+      total_del += del_n
+      files.push({
+        path: fp,
+        oldPath: str(get(old_map, fp, "")),
+        kind: str(get(kind_map, fp, "modified")),
+        additions: add_n,
+        deletions: del_n
+      })
+    }
+  }
+
+  return {
+    ok: true,
+    sha: p[0].trim(),
+    shortSha: p[1].trim(),
+    parents: parents,
+    author: p[3].trim(),
+    email: p[4].trim(),
+    dateIso: p[5].trim(),
+    relativeDate: p[6].trim(),
+    branches: dec.branches,
+    tags: dec.tags,
+    summary: p[8].trim(),
+    body: body,
+    totalAdditions: total_add,
+    totalDeletions: total_del,
+    files: files
+  }
+}
+
+fn git_commit_file_diff(repo_path: str, sha: str, rel_path: str, hide_ws: Bool = false): Object {
+  if not is_git_repo_dir(repo_path) or sha == "" or rel_path == "" {
+    return {path: rel_path, isBinary: false, isImage: false, additions: 0, deletions: 0, hunks: []}
+  }
+  mut argv = ["git", "show", "--format=", "-M"]
+  if hide_ws { argv.push("-w") }
+  argv.push(sha)
+  argv.push("--")
+  argv.push(rel_path)
+  imut r = sys.run(argv, {cwd: repo_path})
+  imut parsed = parse_unified_patch_hunks(r.stdout)
+  return {
+    path: rel_path,
+    sha: sha,
+    isBinary: parsed.isBinary,
+    isImage: false,
+    additions: parsed.additions,
+    deletions: parsed.deletions,
+    hunks: parsed.hunks,
+    rawPatch: r.stdout
+  }
+}
+
+fn git_list_branches(repo_path: str): Object {
+  if not is_git_repo_dir(repo_path) {
+    return {current: "", defaultBranch: "main", local: [], remote: []}
+  }
+  imut def_b = git_detect_default_branch(repo_path)
+  imut fmt = "%(HEAD)%x1f%(refname:short)%x1f%(objectname:short)%x1f%(committerdate:relative)%x1f%(upstream:short)%x1f%(subject)"
+  imut rl = sys.run(["git", "for-each-ref", "--sort=-committerdate", "--format={fmt}", "refs/heads"], {cwd: repo_path})
+  mut current = ""
+  mut local = []
+  for ln in rl.stdout.split("\n") {
+    if ln.trim() == "" { continue }
+    imut p = ln.split("\x1f")
+    if len(p) >= 6 {
+      imut is_cur = p[0].trim() == "*"
+      imut bname = p[1].trim()
+      if is_cur { current = bname }
+      local.push({
+        name: bname,
+        isCurrent: is_cur,
+        isDefault: bname == def_b,
+        shortSha: p[2].trim(),
+        relativeDate: p[3].trim(),
+        upstream: p[4].trim(),
+        subject: p[5].trim(),
+        isRemote: false
+      })
+    }
+  }
+  imut rr = sys.run(["git", "for-each-ref", "--sort=-committerdate", "--format={fmt}", "refs/remotes"], {cwd: repo_path})
+  mut remote = []
+  for ln in rr.stdout.split("\n") {
+    if ln.trim() == "" { continue }
+    imut p = ln.split("\x1f")
+    if len(p) >= 6 {
+      imut rname = p[1].trim()
+      if rname.ends_with("/HEAD") or rname == "origin" { continue }
+      remote.push({
+        name: rname,
+        isCurrent: false,
+        isDefault: false,
+        shortSha: p[2].trim(),
+        relativeDate: p[3].trim(),
+        upstream: "",
+        subject: p[5].trim(),
+        isRemote: true
+      })
+    }
+  }
+  return {
+    current: current,
+    defaultBranch: def_b,
+    local: local,
+    remote: remote
+  }
+}
+
+fn git_checkout_branch(repo_path: str, target_branch: str, strategy: str = "bring"): Object {
+  if not is_git_repo_dir(repo_path) or target_branch.trim() == "" {
+    return {ok: false, error: "Invalid branch"}
+  }
+  if strategy == "stash" {
+    sys.run(["git", "stash", "push", "-u", "-m", "Lube Git auto-stash before switching to {target_branch}"], {cwd: repo_path})
+  }
+  mut b = target_branch.trim()
+  mut argv = ["git", "checkout", b]
+  if b.starts_with("origin/") {
+    imut local_name = b.slice(7)
+    imut chk = sys.run(["git", "show-ref", "--verify", "--quiet", "refs/heads/{local_name}"], {cwd: repo_path})
+    if chk.code == 0 {
+      argv = ["git", "checkout", local_name]
+    } else {
+      argv = ["git", "checkout", "-b", local_name, "--track", b]
+    }
+  }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: r.stderr.trim(), needsStashChoice: ("overwritten by checkout" in r.stderr)}
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_create_branch(repo_path: str, name: str, base_ref: str = ""): Object {
+  imut clean = name.trim().replace(" ", "-")
+  if clean == "" { return {ok: false, error: "Branch name is required"} }
+  mut argv = ["git", "checkout", "-b", clean]
+  if base_ref.trim() != "" { argv.push(base_ref.trim()) }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_rename_branch(repo_path: str, old_name: str, new_name: str): Object {
+  imut clean = new_name.trim().replace(" ", "-")
+  if clean == "" { return {ok: false, error: "New branch name is required"} }
+  imut r = sys.run(["git", "branch", "-m", old_name, clean], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_delete_branch(repo_path: str, branch_name: str, delete_remote: Bool = false): Object {
+  imut r = sys.run(["git", "branch", "-D", branch_name], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  if delete_remote {
+    sys.run(["git", "push", "origin", "--delete", branch_name], {cwd: repo_path})
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_stash_create(repo_path: str, message: str = ""): Object {
+  mut argv = ["git", "stash", "push", "-u"]
+  if message.trim() != "" {
+    argv.push("-m")
+    argv.push(message.trim())
+  }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_stash_detail(repo_path: str, stash_ref: str = "stash@\{0}"): Object {
+  if not is_git_repo_dir(repo_path) { return {ok: false, files: []} }
+  // Include untracked stash parent (^3) if present
+  imut st = sys.run(["git", "stash", "show", "-u", "--name-status", stash_ref], {cwd: repo_path})
+  imut ns = sys.run(["git", "stash", "show", "-u", "--numstat", stash_ref], {cwd: repo_path})
+  mut kind_map = {}
+  for sln in st.stdout.split("\n") {
+    if sln.trim() == "" { continue }
+    imut cols = sln.split("\t")
+    if len(cols) >= 2 {
+      imut c = cols[0].slice(0, 1)
+      mut k = "modified"
+      if c == "A" { k = "new" }
+      else if c == "D" { k = "deleted" }
+      else if c == "R" { k = "renamed" }
+      kind_map[cols[-1].trim()] = k
+    }
+  }
+  mut files = []
+  for nln in ns.stdout.split("\n") {
+    if nln.trim() == "" { continue }
+    imut cols = nln.split("\t")
+    if len(cols) >= 3 {
+      imut fp = cols.slice(2).join("\t").trim()
+      files.push({
+        path: fp,
+        kind: str(get(kind_map, fp, "modified")),
+        additions: Number(cols[0], 0),
+        deletions: Number(cols[1], 0)
+      })
+    }
+  }
+  return {ok: true, ref: stash_ref, files: files}
+}
+
+fn git_stash_file_diff(repo_path: str, stash_ref: str, rel_path: str): Object {
+  imut r = sys.run(["git", "stash", "show", "-u", "-p", stash_ref], {cwd: repo_path})
+  if r.code != 0 {
+    return {path: rel_path, hunks: [], additions: 0, deletions: 0, isBinary: false, isImage: false}
+  }
+  // Slice out the diff section for rel_path
+  mut chunk_lines = str[]
+  mut in_target = false
+  for ln in r.stdout.split("\n") {
+    if ln.starts_with("diff --git ") {
+      in_target = ln.ends_with(" b/{rel_path}") or (" b/{rel_path} " in ln)
+    }
+    if in_target { chunk_lines.push(ln) }
+  }
+  imut sub_patch = chunk_lines.join("\n")
+  imut parsed = parse_unified_patch_hunks(sub_patch)
+  return {
+    path: rel_path,
+    isBinary: parsed.isBinary,
+    isImage: false,
+    additions: parsed.additions,
+    deletions: parsed.deletions,
+    hunks: parsed.hunks,
+    rawPatch: sub_patch
+  }
+}
+
+fn git_stash_restore(repo_path: str, stash_ref: str = "stash@\{0}", pop: Bool = true): Object {
+  mut sub = "apply"
+  if pop { sub = "pop" }
+  imut r = sys.run(["git", "stash", sub, stash_ref], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_stash_drop(repo_path: str, stash_ref: str = "stash@\{0}"): Object {
+  imut r = sys.run(["git", "stash", "drop", stash_ref], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_merge_branch(repo_path: str, source_branch: str, squash: Bool = false): Object {
+  if squash {
+    imut r = sys.run(["git", "merge", "--squash", source_branch], {cwd: repo_path})
+    if r.code != 0 { return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)} }
+    imut c = sys.run(["git", "commit", "-m", "Squash merge branch '{source_branch}'"], {cwd: repo_path})
+    if c.code != 0 { return {ok: false, error: (c.stderr + "\n" + c.stdout).trim(), git: git_full_state(repo_path, false)} }
+    return {ok: true, output: c.stdout.trim(), git: git_full_state(repo_path, false)}
+  }
+  imut r = sys.run(["git", "merge", source_branch], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)} }
+  return {ok: true, output: r.stdout.trim(), git: git_full_state(repo_path, false)}
+}
+
+fn git_rebase_branch(repo_path: str, onto_branch: str): Object {
+  imut r = sys.run(["git", "rebase", onto_branch], {cwd: repo_path})
+  if r.code != 0 {
+    return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)}
+  }
+  return {ok: true, output: r.stdout.trim(), git: git_full_state(repo_path, false)}
+}
+
+fn git_abort_merge_or_rebase(repo_path: str): Object {
+  if fs.exists("{repo_path}/.git/rebase-merge") or fs.exists("{repo_path}/.git/rebase-apply") {
+    sys.run(["git", "rebase", "--abort"], {cwd: repo_path})
+  }
+  if fs.exists("{repo_path}/.git/MERGE_HEAD") {
+    sys.run(["git", "merge", "--abort"], {cwd: repo_path})
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_compare_branches(repo_path: str, base_ref: str, target_ref: str): Object {
+  imut r = sys.run(["git", "rev-list", "--left-right", "--count", "{base_ref}...{target_ref}"], {cwd: repo_path})
+  mut behind = 0
+  mut ahead = 0
+  if r.code == 0 {
+    imut parts = r.stdout.trim().split("\t")
+    if len(parts) >= 2 {
+      behind = Number(parts[0], 0)
+      ahead = Number(parts[1], 0)
+    }
+  }
+  imut commits = git_history_log(repo_path, 60, "", "{base_ref}..{target_ref}")
+  return {ok: true, behind: behind, ahead: ahead, commits: commits}
+}
+
+fn git_cherry_pick_commit(repo_path: str, sha: str): Object {
+  imut r = sys.run(["git", "cherry-pick", sha], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim(), git: git_full_state(repo_path, false)} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_revert_commit(repo_path: str, sha: str): Object {
+  imut r = sys.run(["git", "revert", "--no-edit", sha], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim(), git: git_full_state(repo_path, false)} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_reset_to_commit(repo_path: str, sha: str, mode: str = "mixed"): Object {
+  mut flag = "--mixed"
+  if mode == "soft" { flag = "--soft" }
+  else if mode == "hard" { flag = "--hard" }
+  imut r = sys.run(["git", "reset", flag, sha], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_create_tag(repo_path: str, tag_name: str, sha: str = "HEAD", message: str = ""): Object {
+  imut t = tag_name.trim()
+  if t == "" { return {ok: false, error: "Tag name required"} }
+  mut argv = ["git", "tag", t, sha]
+  if message.trim() != "" {
+    argv = ["git", "tag", "-a", t, "-m", message.trim(), sha]
+  }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_delete_tag(repo_path: str, tag_name: str, delete_remote: Bool = false): Object {
+  imut t = tag_name.trim()
+  if t == "" { return {ok: false, error: "Tag name required"} }
+  imut r = sys.run(["git", "tag", "-d", t], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  if delete_remote {
+    sys.run(["git", "push", "origin", ":refs/tags/{t}"], {cwd: repo_path})
+  }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_checkout_commit(repo_path: str, sha: str): Object {
+  imut r = sys.run(["git", "checkout", sha.trim()], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_commit_range_detail(repo_path: str, oldest_sha: str, newest_sha: str): Object {
+  if not is_git_repo_dir(repo_path) { return {ok: false, error: "Invalid repo"} }
+  mut base_ref = "{oldest_sha}^"
+  imut chk = sys.run(["git", "rev-parse", "--verify", base_ref], {cwd: repo_path})
+  if chk.code != 0 {
+    // Root commit empty tree hash
+    base_ref = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+  }
+  imut ns = sys.run(["git", "diff", "--numstat", "-M", base_ref, newest_sha], {cwd: repo_path})
+  imut st = sys.run(["git", "diff", "--name-status", "-M", base_ref, newest_sha], {cwd: repo_path})
+  mut kind_map = {}
+  for sln in st.stdout.split("\n") {
+    if sln.trim() == "" { continue }
+    imut cols = sln.split("\t")
+    if len(cols) >= 2 {
+      imut c = cols[0].slice(0, 1)
+      mut k = "modified"
+      if c == "A" { k = "new" }
+      else if c == "D" { k = "deleted" }
+      else if c == "R" { k = "renamed" }
+      kind_map[cols[-1].trim()] = k
+    }
+  }
+  mut files = []
+  mut total_add = 0
+  mut total_del = 0
+  for nln in ns.stdout.split("\n") {
+    if nln.trim() == "" { continue }
+    imut cols = nln.split("\t")
+    if len(cols) >= 3 {
+      imut add_n = Number(cols[0], 0)
+      imut del_n = Number(cols[1], 0)
+      mut fp = cols.slice(2).join("\t").trim()
+      if " => " in fp and not has(kind_map, fp) { fp = fp.split(" => ")[-1].trim() }
+      total_add += add_n
+      total_del += del_n
+      files.push({path: fp, kind: str(get(kind_map, fp, "modified")), additions: add_n, deletions: del_n})
+    }
+  }
+  return {
+    ok: true,
+    baseRef: base_ref,
+    newestSha: newest_sha,
+    totalAdditions: total_add,
+    totalDeletions: total_del,
+    files: files
+  }
+}
+
+fn git_commit_range_file_diff(repo_path: str, base_ref: str, newest_sha: str, rel_path: str, hide_ws: Bool = false): Object {
+  mut argv = ["git", "diff", "-M"]
+  if hide_ws { argv.push("-w") }
+  argv.push(base_ref)
+  argv.push(newest_sha)
+  argv.push("--")
+  argv.push(rel_path)
+  imut r = sys.run(argv, {cwd: repo_path})
+  imut parsed = parse_unified_patch_hunks(r.stdout)
+  return {
+    path: rel_path,
+    isBinary: parsed.isBinary,
+    isImage: false,
+    additions: parsed.additions,
+    deletions: parsed.deletions,
+    hunks: parsed.hunks,
+    rawPatch: r.stdout
+  }
+}
+
+fn git_squash_recent_commits(repo_path: str, base_parent_sha: str, summary: str, description: str): Object {
+  imut r = sys.run(["git", "reset", "--soft", base_parent_sha], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  mut argv = ["git", "commit", "-m", summary.trim()]
+  if description.trim() != "" {
+    argv.push("-m")
+    argv.push(description.trim())
+  }
+  imut c = sys.run(argv, {cwd: repo_path})
+  if c.code != 0 { return {ok: false, error: (c.stderr + "\n" + c.stdout).trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_fetch_origin(repo_path: str): Object {
+  imut r = sys.run(["git", "fetch", "--all", "--prune"], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim(), git: git_full_state(repo_path, false)} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_pull_origin(repo_path: str, rebase: Bool = false): Object {
+  mut argv = ["git", "pull"]
+  if rebase { argv.push("--rebase") }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_push_origin(repo_path: str, force_lease: Bool = false, push_tags: Bool = false): Object {
+  imut st = git_full_state(repo_path, false)
+  mut argv = ["git", "push"]
+  if str(get(st, "upstream", "")) == "" {
+    argv = ["git", "push", "-u", "origin", str(get(st, "branch", "HEAD"))]
+  }
+  if force_lease { argv.push("--force-with-lease") }
+  if push_tags { argv.push("--follow-tags") }
+  imut r = sys.run(argv, {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: (r.stderr + "\n" + r.stdout).trim(), git: git_full_state(repo_path, false)} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_set_remote_url(repo_path: str, remote_url: str): Object {
+  imut u = remote_url.trim()
+  if u == "" { return {ok: false, error: "Remote URL required"} }
+  imut cur = sys.run(["git", "remote", "get-url", "origin"], {cwd: repo_path})
+  mut r = cur
+  if cur.code == 0 {
+    r = sys.run(["git", "remote", "set-url", "origin", u], {cwd: repo_path})
+  } else {
+    r = sys.run(["git", "remote", "add", "origin", u], {cwd: repo_path})
+  }
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, git: git_full_state(repo_path, false)}
+}
+
+fn git_create_new_repository(parent_dir: str, name: str, description: str, init_readme: Bool, gitignore_tpl: str, license_tpl: str, default_branch: str = "main"): Object {
+  imut clean = name.trim()
+  if clean == "" or parent_dir.trim() == "" {
+    return {ok: false, error: "Repository name and local path are required"}
+  }
+  imut target = "{parent_dir.trim()}/{clean}"
+  if not fs.exists(target) { fs.make_dir(target) }
+  imut r = sys.run(["git", "init", "-b", default_branch], {cwd: target})
+  if r.code != 0 {
+    sys.run(["git", "init"], {cwd: target})
+  }
+  if init_readme {
+    mut rd = "# {clean}\n"
+    if description.trim() != "" { rd += "\n{description.trim()}\n" }
+    write_file("{target}/README.md", rd)
+  }
+  if gitignore_tpl != "" and gitignore_tpl != "None" {
+    mut gi = ".DS_Store\n"
+    if gitignore_tpl == "Node" { gi += "node_modules/\ndist/\n.env\n" }
+    else if gitignore_tpl == "Python" { gi += "__pycache__/\n*.pyc\n.venv/\n" }
+    else if gitignore_tpl == "C / C++" { gi += "*.o\n*.dylib\n*.so\n*.a\nbuild/\n" }
+    else if gitignore_tpl == "Rust" { gi += "target/\n" }
+    else if gitignore_tpl == "Lube" { gi += "plugins/*.dylib\nplugins/*.so\ntimelapse/\n" }
+    write_file("{target}/.gitignore", gi)
+  }
+  if license_tpl == "MIT" {
+    write_file("{target}/LICENSE", "MIT License\n\nCopyright (c) 2026\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software...\n")
+  } else if license_tpl == "Apache-2.0" {
+    write_file("{target}/LICENSE", "Apache License, Version 2.0\nhttps://www.apache.org/licenses/LICENSE-2.0\n")
+  }
+  if init_readme or (gitignore_tpl != "" and gitignore_tpl != "None") or (license_tpl != "" and license_tpl != "None") {
+    sys.run(["git", "add", "-A"], {cwd: target})
+    sys.run(["git", "commit", "-m", "Initial commit"], {cwd: target})
+  }
+  return {ok: true, path: target}
+}
+
+fn git_clone_repository(url_or_slug: str, target_dir: str): Object {
+  mut src = url_or_slug.trim()
+  if src == "" or target_dir.trim() == "" {
+    return {ok: false, error: "URL and destination folder are required"}
+  }
+  if not ("://" in src) and not src.starts_with("git@") and "/" in src {
+    src = "https://github.com/{src}.git"
+  }
+  imut parent = target_dir.split("/").slice(0, -1).join("/")
+  if parent != "" and not fs.exists(parent) { fs.make_dir(parent) }
+  imut r = sys.run(["git", "clone", src, target_dir.trim()], {cwd: sys.cwd()})
+  if r.code != 0 {
+    return {ok: false, error: (r.stderr + "\n" + r.stdout).trim()}
+  }
+  return {ok: true, path: target_dir.trim()}
+}
+
+fn git_list_worktrees(repo_path: str): List {
+  if not is_git_repo_dir(repo_path) { return [] }
+  imut r = sys.run(["git", "worktree", "list", "--porcelain"], {cwd: repo_path})
+  if r.code != 0 { return [] }
+  mut out = []
+  mut cur_p = ""
+  mut cur_h = ""
+  mut cur_b = ""
+  for ln in (r.stdout + "\n").split("\n") {
+    if ln.starts_with("worktree ") {
+      cur_p = ln.slice(9).trim()
+    } else if ln.starts_with("HEAD ") {
+      cur_h = ln.slice(5).trim().slice(0, 7)
+    } else if ln.starts_with("branch ") {
+      cur_b = ln.slice(7).replace("refs/heads/", "").trim()
+    } else if ln.trim() == "" and cur_p != "" {
+      out.push({path: cur_p, shortSha: cur_h, branch: cur_b, isMain: cur_p == repo_path})
+      cur_p = ""
+      cur_h = ""
+      cur_b = ""
+    }
+  }
+  return out
+}
+
+fn git_add_worktree(repo_path: str, wt_path: str, branch: str): Object {
+  imut r = sys.run(["git", "worktree", "add", wt_path.trim(), branch.trim()], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, worktrees: git_list_worktrees(repo_path)}
+}
+
+fn git_remove_worktree(repo_path: str, wt_path: str): Object {
+  imut r = sys.run(["git", "worktree", "remove", "--force", wt_path.trim()], {cwd: repo_path})
+  if r.code != 0 { return {ok: false, error: r.stderr.trim()} }
+  return {ok: true, worktrees: git_list_worktrees(repo_path)}
+}
+
+
