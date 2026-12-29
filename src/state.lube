@@ -3,7 +3,7 @@ import fs
 import sys
 import lgit_os
 
-imut LGIT_VERSION = "0.1.0"
+imut LGIT_VERSION = "0.1.1"
 
 fn lgit_home_dir(): str {
   imut custom = sys.env("LGIT_HOME", "")
