@@ -11,15 +11,21 @@ REQ_PLUGINS := fs net sys lgit_os
 
 UNAME := $(shell uname -s 2>/dev/null)
 ARCH  := $(shell uname -m 2>/dev/null)
+EXE   :=
 ifeq ($(UNAME),Darwin)
   CFLAGS       += -fblocks
   PLUGIN_EXT   := .dylib
   PLUGIN_FLAGS := -dynamiclib -Wl,-undefined,dynamic_lookup
   OS_LIBS      := -framework AppKit -framework WebKit -framework Foundation
+else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME)))
+  EXE          := .exe
+  PLUGIN_EXT   := .dll
+  PLUGIN_FLAGS := -shared -static-libgcc
+  OS_LIBS      :=
 else
   PLUGIN_EXT   := .so
   PLUGIN_FLAGS := -shared -fPIC
-  OS_LIBS      := -lpthread
+  OS_LIBS      := -lpthread -lm
 endif
 
 .PHONY: all plugin sync-plugins build app dist install uninstall hot clean
@@ -42,8 +48,8 @@ plugins/lgit_os$(PLUGIN_EXT): src/c/lgit_os.c | plugins
 	$(CC) $(CFLAGS) $(PLUGIN_FLAGS) -I$(LUBE_DIR)/src -o $@ $< $(OS_LIBS)
 
 build: plugin sync-plugins
-	LUBE_PLUGINS="$(CURDIR)/plugins:$(LUBE_DIR)/plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lgit
-	chmod +x lgit
+	LUBE_PLUGINS="plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lgit$(EXE)
+	chmod +x lgit$(EXE)
 
 app: build
 ifeq ($(UNAME),Darwin)

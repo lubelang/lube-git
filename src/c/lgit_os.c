@@ -7,7 +7,8 @@
  */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
-#else
+#elif !defined(_WIN32)
+#define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -31,6 +32,27 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#ifndef strcasecmp
+#define strcasecmp _stricmp
+#endif
+#ifndef strncasecmp
+#define strncasecmp _strnicmp
+#endif
+static int win32_setenv(const char *k, const char *v, int ov) {
+    if (!ov && getenv(k)) return 0;
+    return _putenv_s(k, v ? v : "");
+}
+#define setenv(k, v, o) win32_setenv((k), (v), (o))
+#else
+#include <strings.h>
+#endif
 
 #if defined(__APPLE__)
 #include <dlfcn.h>
@@ -728,6 +750,8 @@ static LubeValue fn_mtime_ms(LubeVM *vm, int argc, const LubeValue *argv) {
     if (stat(path, &st) != 0) return lube->number_value(0);
 #if defined(__APPLE__)
     double ms = (double)st.st_mtimespec.tv_sec * 1000.0 + (double)st.st_mtimespec.tv_nsec / 1e6;
+#elif defined(_WIN32)
+    double ms = (double)st.st_mtime * 1000.0;
 #else
     double ms = (double)st.st_mtim.tv_sec * 1000.0 + (double)st.st_mtim.tv_nsec / 1e6;
 #endif
@@ -1254,9 +1278,22 @@ static LubeValue fn_window_open(LubeVM *vm, int argc, const LubeValue *argv) {
     ar_pop(pool);
     return lube->number_value((double)wid);
 #else
-    (void)argc;
-    (void)argv;
-    return lube->error(vm, "native window_open() is only compiled on macOS; use --web");
+    (void)vm;
+    const char *url = (argc >= 1) ? lube->str(argv[0], NULL) : NULL;
+    if (url && url[0] && !getenv("LUBE_HEADLESS")) {
+        char cmd[1024];
+#ifdef _WIN32
+        snprintf(cmd, sizeof(cmd), "start \"\" msedge --app=\"%s\" 2>NUL || start \"\" \"%s\"", url, url);
+#else
+        if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY")) {
+            snprintf(cmd, sizeof(cmd), "(chromium --app=\"%s\" || google-chrome --app=\"%s\" || xdg-open \"%s\") >/dev/null 2>&1 &", url, url, url);
+            (void)system(cmd);
+        }
+        cmd[0] = '\0';
+#endif
+        if (cmd[0]) (void)system(cmd);
+    }
+    return lube->number_value(1.0);
 #endif
 }
 
