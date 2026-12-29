@@ -1,11 +1,11 @@
 # Lube Git (lgit) - 100% GitHub Desktop clone written from scratch in Lube + pure C99 plugin
 VERSION  := 0.1.0
 LUBE_DIR ?= /Volumes/1tb_External/dev/lube
-LUBE     := $(LUBE_DIR)/lube
+LUBE      = $(LUBE_DIR)/lube$(EXE)
 CC       ?= cc
 CFLAGS   ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter
 
-APP_BUNDLE := /Applications/Lube Git.app
+APP_BUNDLE ?= /Applications/Lube Git.app
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 REQ_PLUGINS := fs net sys lgit_os
 
